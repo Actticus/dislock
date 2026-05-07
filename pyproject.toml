@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dislock"
+version = "0.1.0"
+description = "PostgreSQL-backed distributed locks for cron jobs and commands."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "croniter>=2.0.5",
+    "psycopg2-binary>=2.9.9",
+]
+keywords = ["cron", "distributed-lock", "postgres", "scheduler"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+    "Topic :: System :: Distributed Computing",
+    "Topic :: System :: Systems Administration",
+]
+
+[project.scripts]
+dislock = "dislock.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["dislock"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+addopts = [
+    "-m",
+    "not integration",
+]
+markers = [
+    "integration: tests that require a real PostgreSQL instance",
+]
