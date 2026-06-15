@@ -38,12 +38,12 @@ def test_build_context_from_env_builds_slot_context(monkeypatch):
     monkeypatch.setenv("LOCK_KEY", "demo")
     monkeypatch.setenv("CRON_SCHEDULE", "*/5 * * * *")
 
-    fake_psycopg2 = Mock()
+    fake_psycopg = Mock()
     fake_croniter_module = Mock()
     fake_cron = fake_croniter_module.croniter.return_value
     fake_cron.get_next.return_value = "next-run"
 
-    monkeypatch.setattr(cli, "psycopg2", fake_psycopg2)
+    monkeypatch.setattr(cli, "psycopg", fake_psycopg)
     monkeypatch.setattr(cli, "croniter", fake_croniter_module)
     monkeypatch.setattr(cli, "get_db_time", Mock(return_value="db-now"))
 

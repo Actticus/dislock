@@ -6,6 +6,7 @@ from .core import (
     LeaseLock,
     LockContext,
     SlotLock,
+    acquire_locks,
     build_locks,
     run_with_locks,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "LockContext",
     "LockNotAcquiredError",
     "SlotLock",
+    "acquire_locks",
     "build_locks",
     "run_with_locks",
 ]

@@ -1,0 +1,383 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime
+from time import monotonic
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable
+
+if TYPE_CHECKING:
+    from psycopg import AsyncConnection
+
+from ._queries import (
+    acquire_lock_query,
+    acquire_run_lock_query,
+    expire_lock_query,
+    psycopg,
+    read_current_query,
+    renew_lease_query,
+    require_psycopg,
+)
+from .core import LockContext, normalize_lock_strategies
+from .exceptions import LockNotAcquiredError
+
+LEASE_RENEWER_SHUTDOWN_TIMEOUT = 3.0
+
+logger = logging.getLogger(__name__)
+
+
+async def try_acquire_lock(
+    conn: Any,
+    table_parts: list[str],
+    key: str,
+    expire_at: datetime,
+    value: str,
+) -> tuple[bool, datetime | None]:
+    async with conn.cursor() as cur:
+        await cur.execute(acquire_lock_query(table_parts), (key, value, expire_at))
+        row = await cur.fetchone()
+        if row:
+            logger.info("Lock acquired", extra={"key": key, "expire_at": row[1], "value": value})
+            return True, row[1]
+        return await _read_current(cur, table_parts, key)
+
+
+async def try_acquire_run_lock(
+    conn: Any,
+    table_parts: list[str],
+    key: str,
+    ttl_seconds: float,
+    value: str,
+) -> tuple[bool, datetime | None]:
+    async with conn.cursor() as cur:
+        await cur.execute(acquire_run_lock_query(table_parts), (key, value, ttl_seconds))
+        row = await cur.fetchone()
+        if row:
+            logger.info("Run-lock acquired", extra={"key": key, "expire_at": row[1], "value": value})
+            return True, row[1]
+        return await _read_current(cur, table_parts, key)
+
+
+async def _read_current(cur: Any, table_parts: list[str], key: str) -> tuple[bool, datetime | None]:
+    await cur.execute(read_current_query(table_parts), (key,))
+    current_row = await cur.fetchone()
+    if current_row:
+        logger.warning(
+            "Lock busy",
+            extra={"key": key, "expire_at": current_row[0], "current_value": current_row[1]},
+        )
+        return False, current_row[0]
+
+    logger.warning("Lock busy (row not found after conflict)", extra={"key": key})
+    return False, None
+
+
+async def renew_lease(
+    conn: Any,
+    table_parts: list[str],
+    key: str,
+    ttl_seconds: float,
+    owner_value: str,
+) -> bool:
+    async with conn.cursor() as cur:
+        await cur.execute(renew_lease_query(table_parts), (ttl_seconds, key, owner_value))
+        row = await cur.fetchone()
+        if row:
+            logger.info("Lease renew extended", extra={"key": key, "new_expire_at": row[0]})
+            return True
+        return False
+
+
+async def expire_lock_now(conn: Any, table_parts: list[str], key: str, owner_value: str) -> bool:
+    async with conn.cursor() as cur:
+        await cur.execute(expire_lock_query(table_parts), (key, owner_value))
+        row = await cur.fetchone()
+        if row:
+            logger.info("Expired lock NOW", extra={"key": key})
+            return True
+        return False
+
+
+async def close_connection(conn: Any) -> None:
+    if conn is None:
+        return
+    try:
+        await conn.rollback()
+    except Exception as exc:  # pragma: no cover
+        logger.error("Failed to roll back connection", extra={"error": str(exc)}, exc_info=True)
+    try:
+        await conn.close()
+    except Exception as exc:  # pragma: no cover
+        logger.error("Failed to close connection", extra={"error": str(exc)}, exc_info=True)
+
+
+class SlotLock:
+    """One lock per schedule slot. Async context manager."""
+
+    def __init__(self, context: LockContext) -> None:
+        self.context = context
+        self.connection: Any = None
+
+    async def __aenter__(self) -> SlotLock:
+        require_psycopg()
+        logger.info("Connecting to database for slot-lock")
+        self.connection = await psycopg.AsyncConnection.connect(self.context.url, autocommit=False)
+
+        acquired_slot, slot_expire_at = await try_acquire_lock(
+            conn=self.connection,
+            table_parts=self.context.table_parts,
+            key=self.context.slot_key,
+            expire_at=self.context.next_run_time,
+            value=self.context.owner,
+        )
+        await self.connection.commit()
+
+        if not acquired_slot:
+            await close_connection(self.connection)
+            raise LockNotAcquiredError(
+                f"Slot already taken for {self.context.slot_key} until {slot_expire_at!s}."
+            )
+        return self
+
+    async def __aexit__(self, *_: object) -> bool:
+        await close_connection(self.connection)
+        return False
+
+
+class LeaseRenewer:
+    """Renews a lease row on a fixed cadence using an asyncio task."""
+
+    def __init__(
+        self,
+        dsn: str,
+        table_parts: list[str],
+        run_key: str,
+        ttl_seconds: float,
+        owner_value: str,
+        interval_seconds: float,
+        stop_event: asyncio.Event,
+    ) -> None:
+        self.dsn = dsn
+        self.table_parts = table_parts
+        self.run_key = run_key
+        self.ttl_seconds = ttl_seconds
+        self.owner_value = owner_value
+        self.interval_seconds = interval_seconds
+        self.stop_event = stop_event
+        self.ok = True
+        self._clock = monotonic
+        self.lease_deadline = 0.0
+
+    async def run(self) -> None:
+        require_psycopg()
+        connection = None
+        try:
+            logger.info(
+                "Heartbeat task started",
+                extra={
+                    "key": self.run_key,
+                    "interval": self.interval_seconds,
+                    "ttl": self.ttl_seconds,
+                },
+            )
+            connection = await psycopg.AsyncConnection.connect(self.dsn, autocommit=False)
+            renewed_at = self._clock()
+            self.lease_deadline = renewed_at + self.ttl_seconds
+            next_renew_at = renewed_at + self.interval_seconds
+
+            while not self.stop_event.is_set():
+                wait_timeout = max(0.0, next_renew_at - self._clock())
+                if await self._wait_stop(wait_timeout):
+                    break
+
+                renew_started_at = self._clock()
+                if renew_started_at >= self.lease_deadline:
+                    logger.error(
+                        "Lease renew skipped after local monotonic deadline",
+                        extra={
+                            "key": self.run_key,
+                            "deadline": self.lease_deadline,
+                            "now": renew_started_at,
+                        },
+                    )
+                    self.ok = False
+                    break
+
+                try:
+                    extended = await renew_lease(
+                        conn=connection,
+                        table_parts=self.table_parts,
+                        key=self.run_key,
+                        ttl_seconds=self.ttl_seconds,
+                        owner_value=self.owner_value,
+                    )
+                    await connection.commit()
+                    renewed_at = self._clock()
+                    if not extended:
+                        logger.error(
+                            "Lease renew failed (ownership lost or row missing)",
+                            extra={"key": self.run_key},
+                        )
+                        self.ok = False
+                        break
+                    if renewed_at >= self.lease_deadline:
+                        logger.error(
+                            "Lease renew completed after local monotonic deadline",
+                            extra={
+                                "key": self.run_key,
+                                "deadline": self.lease_deadline,
+                                "now": renewed_at,
+                            },
+                        )
+                        self.ok = False
+                        break
+                    self.lease_deadline = renewed_at + self.ttl_seconds
+                    next_renew_at = renewed_at + self.interval_seconds
+                except Exception as exc:
+                    try:
+                        await connection.rollback()
+                    except Exception as rollback_exc:  # pragma: no cover
+                        logger.error(
+                            "Lease renew rollback failed",
+                            extra={"key": self.run_key, "error": str(rollback_exc)},
+                            exc_info=True,
+                        )
+                    logger.error(
+                        "Lease renew exception",
+                        extra={"key": self.run_key, "error": str(exc)},
+                        exc_info=True,
+                    )
+                    self.ok = False
+                    break
+        except Exception as exc:  # pragma: no cover
+            logger.error(
+                "Lease renew task could not start/connect",
+                extra={"error": str(exc)},
+                exc_info=True,
+            )
+            self.ok = False
+        finally:
+            await close_connection(connection)
+            logger.info("Lease renew task stopped", extra={"key": self.run_key, "ok": self.ok})
+
+    async def _wait_stop(self, timeout: float) -> bool:
+        try:
+            await asyncio.wait_for(self.stop_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+
+class LeaseLock:
+    """One lock for the whole runtime of the job. Async context manager."""
+
+    def __init__(self, context: LockContext) -> None:
+        if context.run_ttl_seconds is None:
+            raise ValueError("LockContext.run_ttl_seconds is required for LeaseLock")
+        if context.lease_interval_seconds is None:
+            raise ValueError("LockContext.lease_interval_seconds is required for LeaseLock")
+        self.context = context
+        self.connection: Any = None
+        self.stop_event = asyncio.Event()
+        self.renewer = LeaseRenewer(
+            dsn=context.url,
+            table_parts=context.table_parts,
+            run_key=context.lease_key,
+            ttl_seconds=context.run_ttl_seconds,
+            owner_value=context.owner,
+            interval_seconds=context.lease_interval_seconds,
+            stop_event=self.stop_event,
+        )
+        self.renewer_task: asyncio.Task[None] | None = None
+
+    async def __aenter__(self) -> LeaseLock:
+        require_psycopg()
+        logger.info("Connecting to database for run-lock")
+        self.connection = await psycopg.AsyncConnection.connect(self.context.url, autocommit=False)
+
+        acquired_run, run_expire_at = await try_acquire_run_lock(
+            conn=self.connection,
+            table_parts=self.context.table_parts,
+            key=self.context.lease_key,
+            ttl_seconds=self.renewer.ttl_seconds,
+            value=self.context.owner,
+        )
+        await self.connection.commit()
+
+        if not acquired_run:
+            await close_connection(self.connection)
+            raise LockNotAcquiredError(
+                f"Run-lock busy for {self.context.lease_key} until {run_expire_at!s}."
+            )
+
+        self.renewer_task = asyncio.create_task(self.renewer.run())
+        return self
+
+    async def __aexit__(self, *_: object) -> bool:
+        self.stop_event.set()
+        await self._join_renewer()
+        if not self.renewer.ok:
+            logger.warning(
+                "Lease renew not OK (ownership may have been lost)",
+                extra={"key": self.context.lease_key},
+            )
+
+        other_connection = None
+        try:
+            if self.renewer.ok:
+                other_connection = await psycopg.AsyncConnection.connect(
+                    self.context.url, autocommit=False
+                )
+                expired = await expire_lock_now(
+                    other_connection,
+                    self.context.table_parts,
+                    self.context.lease_key,
+                    self.context.owner,
+                )
+                await other_connection.commit()
+                if not expired:
+                    logger.warning(
+                        "Could not expire run-lock on exit (not owner or already expired)",
+                        extra={"key": self.context.lease_key},
+                    )
+        except Exception as exc:  # pragma: no cover
+            logger.error("Failed to expire run-lock on exit", extra={"error": str(exc)}, exc_info=True)
+        finally:
+            await close_connection(self.connection)
+            await close_connection(other_connection)
+        return False
+
+    async def _join_renewer(self) -> None:
+        if self.renewer_task is None:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(self.renewer_task), timeout=LEASE_RENEWER_SHUTDOWN_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Lease renew task did not stop in time; cancelling",
+                extra={"key": self.context.lease_key},
+            )
+            self.renewer_task.cancel()
+            try:
+                await self.renewer_task
+            except (asyncio.CancelledError, Exception):  # pragma: no cover
+                pass
+
+
+def build_locks(context: LockContext, strategies: Iterable[str]) -> list[SlotLock | LeaseLock]:
+    lock_mapping: dict[str, type[SlotLock] | type[LeaseLock]] = {
+        "slot": SlotLock,
+        "lease": LeaseLock,
+    }
+    return [lock_mapping[strategy](context) for strategy in normalize_lock_strategies(strategies)]
+
+
+@asynccontextmanager
+async def acquire_locks(context: LockContext, strategies: Iterable[str]) -> AsyncIterator[None]:
+    async with AsyncExitStack() as stack:
+        for lock in build_locks(context, strategies):
+            await stack.enter_async_context(lock)
+        yield

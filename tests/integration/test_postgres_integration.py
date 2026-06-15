@@ -4,7 +4,7 @@ import uuid
 from datetime import timedelta
 
 import pytest
-import psycopg2
+import psycopg
 
 from dislock import LeaseLock, LockContext, LockNotAcquiredError, SlotLock
 from dislock.core import get_db_time
@@ -33,8 +33,7 @@ def db_url():
 
 @pytest.fixture
 def connection(db_url):
-    conn = psycopg2.connect(db_url)
-    conn.autocommit = False
+    conn = psycopg.connect(db_url, autocommit=False)
     try:
         yield conn
     finally:
@@ -74,7 +73,7 @@ def lock_context_factory(db_url, connection):
 
 
 def _fetch_expire_at(db_url: str, table_name: str, key: str):
-    conn = psycopg2.connect(db_url)
+    conn = psycopg.connect(db_url, autocommit=False)
     try:
         with conn.cursor() as cur:
             cur.execute(f"SELECT expire_at FROM {table_name} WHERE key = %s;", (key,))

@@ -2,21 +2,26 @@ from __future__ import annotations
 
 import logging
 import subprocess
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from threading import Event, Thread
 from time import monotonic
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
+if TYPE_CHECKING:
+    from psycopg import Connection
+
+from ._queries import (
+    acquire_lock_query,
+    acquire_run_lock_query,
+    expire_lock_query,
+    psycopg,
+    read_current_query,
+    renew_lease_query,
+    require_psycopg,
+)
 from .exceptions import LockNotAcquiredError
-
-try:  # pragma: no cover - exercised indirectly in runtime environments
-    import psycopg2
-    from psycopg2 import sql
-except ModuleNotFoundError:  # pragma: no cover
-    psycopg2 = None
-    sql = None
 
 MIN_LEASE_INTERVAL_SECONDS = 1.0
 MAX_LEASE_INTERVAL_SECONDS = 10.0
@@ -26,14 +31,6 @@ LOCK_ORDER = ("slot", "lease")
 
 logging.getLogger("dislock").addHandler(logging.NullHandler())
 logger = logging.getLogger(__name__)
-
-
-def require_psycopg2() -> None:
-    if psycopg2 is None or sql is None:
-        raise ModuleNotFoundError(
-            "psycopg2 is required to use PostgreSQL-backed locks. "
-            "Install dislock with its runtime dependencies."
-        )
 
 
 def execute_command(cmd_parts: list[str]) -> int:
@@ -62,11 +59,6 @@ def normalize_lock_strategies(strategies: Iterable[str]) -> tuple[str, ...]:
     return tuple(strategy for strategy in LOCK_ORDER if strategy in strategy_set)
 
 
-def make_qualified_table_name(parts: list[str]) -> Any:
-    require_psycopg2()
-    return sql.SQL(".").join([sql.Identifier(part) for part in parts])
-
-
 def get_db_time(conn: Any) -> datetime:
     with conn.cursor() as cur:
         cur.execute("SELECT NOW();")
@@ -81,34 +73,14 @@ def try_acquire_lock(
     expire_at: datetime,
     value: str,
 ) -> tuple[bool, datetime | None]:
-    t = make_qualified_table_name(table_parts)
-    query = sql.SQL(
-        """
-        INSERT INTO {t} (key, value, expire_at)
-        VALUES (%s, %s, %s)
-        ON CONFLICT (key) DO UPDATE
-        SET value = EXCLUDED.value,
-            expire_at = EXCLUDED.expire_at
-        WHERE {t}.expire_at <= NOW()
-        RETURNING key, expire_at;
-        """
-    ).format(t=t)
-
     with conn.cursor() as cur:
-        cur.execute(query, (key, value, expire_at))
+        cur.execute(acquire_lock_query(table_parts), (key, value, expire_at))
         row = cur.fetchone()
         if row:
             logger.info("Lock acquired: key=%s expire_at=%s value=%s", key, row[1], value)
             return True, row[1]
 
-        current_query = sql.SQL(
-            """
-            SELECT expire_at, value
-            FROM {t}
-            WHERE key = %s;
-            """
-        ).format(t=t)
-        cur.execute(current_query, (key,))
+        cur.execute(read_current_query(table_parts), (key,))
         current_row = cur.fetchone()
         if current_row:
             logger.warning(
@@ -130,34 +102,14 @@ def try_acquire_run_lock(
     ttl_seconds: float,
     value: str,
 ) -> tuple[bool, datetime | None]:
-    t = make_qualified_table_name(table_parts)
-    query = sql.SQL(
-        """
-        INSERT INTO {t} (key, value, expire_at)
-        VALUES (%s, %s, NOW() + (%s * INTERVAL '1 second'))
-        ON CONFLICT (key) DO UPDATE
-        SET value = EXCLUDED.value,
-            expire_at = EXCLUDED.expire_at
-        WHERE {t}.expire_at <= NOW()
-        RETURNING key, expire_at;
-        """
-    ).format(t=t)
-
     with conn.cursor() as cur:
-        cur.execute(query, (key, value, ttl_seconds))
+        cur.execute(acquire_run_lock_query(table_parts), (key, value, ttl_seconds))
         row = cur.fetchone()
         if row:
             logger.info("Run-lock acquired: key=%s expire_at=%s value=%s", key, row[1], value)
             return True, row[1]
 
-        current_query = sql.SQL(
-            """
-            SELECT expire_at, value
-            FROM {t}
-            WHERE key = %s;
-            """
-        ).format(t=t)
-        cur.execute(current_query, (key,))
+        cur.execute(read_current_query(table_parts), (key,))
         current_row = cur.fetchone()
         if current_row:
             logger.warning(
@@ -179,19 +131,8 @@ def renew_lease(
     ttl_seconds: float,
     owner_value: str,
 ) -> bool:
-    t = make_qualified_table_name(table_parts)
-    query = sql.SQL(
-        """
-        UPDATE {t}
-        SET expire_at = NOW() + (%s * INTERVAL '1 second')
-        WHERE key = %s
-          AND value = %s
-        RETURNING expire_at;
-        """
-    ).format(t=t)
-
     with conn.cursor() as cur:
-        cur.execute(query, (ttl_seconds, key, owner_value))
+        cur.execute(renew_lease_query(table_parts), (ttl_seconds, key, owner_value))
         row = cur.fetchone()
         if row:
             logger.info("Lease renew extended: key=%s new_expire_at=%s", key, row[0])
@@ -200,19 +141,8 @@ def renew_lease(
 
 
 def expire_lock_now(conn: Any, table_parts: list[str], key: str, owner_value: str) -> bool:
-    t = make_qualified_table_name(table_parts)
-    query = sql.SQL(
-        """
-        UPDATE {t}
-        SET expire_at = NOW()
-        WHERE key = %s
-          AND value = %s
-        RETURNING key;
-        """
-    ).format(t=t)
-
     with conn.cursor() as cur:
-        cur.execute(query, (key, owner_value))
+        cur.execute(expire_lock_query(table_parts), (key, owner_value))
         row = cur.fetchone()
         if row:
             logger.info("Expired lock NOW: key=%s", key)
@@ -270,17 +200,16 @@ class LockContext:
 class BaseLock:
     def __init__(self, context: LockContext) -> None:
         self.context = context
-        self.connection: Any = None
+        self.connection: Connection[Any] | None = None
 
 
 class SlotLock(BaseLock):
     """One lock per schedule slot."""
 
     def __enter__(self) -> SlotLock:
-        require_psycopg2()
+        require_psycopg()
         logger.info("Connecting to database for slot-lock...")
-        self.connection = psycopg2.connect(self.context.url)
-        self.connection.autocommit = False
+        self.connection = psycopg.connect(self.context.url, autocommit=False)
 
         acquired_slot, slot_expire_at = try_acquire_lock(
             conn=self.connection,
@@ -327,7 +256,7 @@ class LeaseRenewer(Thread):
         self.lease_deadline = 0.0
 
     def run(self) -> None:
-        require_psycopg2()
+        require_psycopg()
         connection = None
         try:
             logger.info(
@@ -336,8 +265,7 @@ class LeaseRenewer(Thread):
                 self.interval_seconds,
                 self.ttl_seconds,
             )
-            connection = psycopg2.connect(self.dsn)
-            connection.autocommit = False
+            connection = psycopg.connect(self.dsn, autocommit=False)
             renewed_at = self._clock()
             self.lease_deadline = renewed_at + self.ttl_seconds
             next_renew_at = renewed_at + self.interval_seconds
@@ -433,10 +361,9 @@ class LeaseLock(BaseLock):
         )
 
     def __enter__(self) -> LeaseLock:
-        require_psycopg2()
+        require_psycopg()
         logger.info("Connecting to database for run-lock...")
-        self.connection = psycopg2.connect(self.context.url)
-        self.connection.autocommit = False
+        self.connection = psycopg.connect(self.context.url, autocommit=False)
 
         acquired_run, run_expire_at = try_acquire_run_lock(
             conn=self.connection,
@@ -464,8 +391,7 @@ class LeaseLock(BaseLock):
 
         other_connection = None
         try:
-            other_connection = psycopg2.connect(self.context.url)
-            other_connection.autocommit = False
+            other_connection = psycopg.connect(self.context.url, autocommit=False)
             if self.lease_renewer.ok:
                 expired = expire_lock_now(
                     other_connection,
@@ -495,9 +421,14 @@ def build_locks(context: LockContext, strategies: Iterable[str]) -> list[BaseLoc
     return [lock_mapping[strategy](context) for strategy in normalize_lock_strategies(strategies)]
 
 
-def run_with_locks(cmd_parts: list[str], context: LockContext, strategies: Iterable[str]) -> int:
-    locks = build_locks(context, strategies)
+@contextmanager
+def acquire_locks(context: LockContext, strategies: Iterable[str]) -> Iterator[None]:
     with ExitStack() as stack:
-        for lock in locks:
+        for lock in build_locks(context, strategies):
             stack.enter_context(lock)
+        yield
+
+
+def run_with_locks(cmd_parts: list[str], context: LockContext, strategies: Iterable[str]) -> int:
+    with acquire_locks(context, strategies):
         return execute_command(cmd_parts)

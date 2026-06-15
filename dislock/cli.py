@@ -27,9 +27,9 @@ except ModuleNotFoundError:  # pragma: no cover
     croniter = None
 
 try:  # pragma: no cover - exercised indirectly in runtime environments
-    import psycopg2
+    import psycopg
 except ModuleNotFoundError:  # pragma: no cover
-    psycopg2 = None
+    psycopg = None
 
 
 def require_env(name: str) -> str:
@@ -43,8 +43,8 @@ def require_cli_dependencies() -> None:
     missing = []
     if croniter is None:
         missing.append("croniter")
-    if psycopg2 is None:
-        missing.append("psycopg2")
+    if psycopg is None:
+        missing.append("psycopg")
     if missing:
         raise ConfigurationError(
             "Missing runtime dependencies: " + ", ".join(missing) + ". Install the package dependencies first."
@@ -86,7 +86,7 @@ def build_context_from_env(url_env_name: str) -> tuple[tuple[str, ...], LockCont
         schedule = require_env("CRON_SCHEDULE")
         connection = None
         try:
-            connection = psycopg2.connect(url)
+            connection = psycopg.connect(url, autocommit=False)
             next_run_time = croniter.croniter(schedule, get_db_time(connection)).get_next(datetime)
         except Exception as exc:
             raise ConfigurationError("Failed to calculate next run time from CRON_SCHEDULE.") from exc

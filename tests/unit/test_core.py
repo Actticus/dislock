@@ -43,8 +43,8 @@ def test_build_locks_puts_slot_lock_before_lease_lock():
 
 def test_lease_renewer_reuses_single_connection(monkeypatch):
     class FakeConnection:
-        def __init__(self):
-            self.autocommit = True
+        def __init__(self, autocommit):
+            self.autocommit = autocommit
             self.commit_calls = 0
             self.rollback_calls = 0
             self.closed = False
@@ -71,9 +71,9 @@ def test_lease_renewer_reuses_single_connection(monkeypatch):
     connections = []
     renewed_connections = []
 
-    def fake_connect(dsn):
+    def fake_connect(dsn, autocommit):
         assert dsn == "postgresql://example"
-        conn = FakeConnection()
+        conn = FakeConnection(autocommit)
         connections.append(conn)
         return conn
 
@@ -85,7 +85,7 @@ def test_lease_renewer_reuses_single_connection(monkeypatch):
         assert owner_value == "owner-1"
         return True
 
-    monkeypatch.setattr("dislock.core.psycopg2", type("FakePsycopg2", (), {"connect": staticmethod(fake_connect)}))
+    monkeypatch.setattr("dislock.core.psycopg", type("FakePsycopg", (), {"connect": staticmethod(fake_connect)}))
     monkeypatch.setattr("dislock.core.renew_lease", fake_renew_lease)
 
     renewer = LeaseRenewer(
@@ -111,8 +111,8 @@ def test_lease_renewer_reuses_single_connection(monkeypatch):
 
 def test_lease_renewer_marks_not_ok_when_monotonic_deadline_is_missed(monkeypatch):
     class FakeConnection:
-        def __init__(self):
-            self.autocommit = True
+        def __init__(self, autocommit):
+            self.autocommit = autocommit
             self.commit_calls = 0
             self.rollback_calls = 0
             self.closed = False
@@ -133,15 +133,15 @@ def test_lease_renewer_marks_not_ok_when_monotonic_deadline_is_missed(monkeypatc
         def wait(self, _timeout):
             return False
 
-    def fake_connect(_dsn):
-        return FakeConnection()
+    def fake_connect(_dsn, autocommit):
+        return FakeConnection(autocommit)
 
     def fake_renew_lease(**_kwargs):
         return True
 
     clock_values = iter([100.0, 100.2, 101.4])
 
-    monkeypatch.setattr("dislock.core.psycopg2", type("FakePsycopg2", (), {"connect": staticmethod(fake_connect)}))
+    monkeypatch.setattr("dislock.core.psycopg", type("FakePsycopg", (), {"connect": staticmethod(fake_connect)}))
     monkeypatch.setattr("dislock.core.renew_lease", fake_renew_lease)
 
     renewer = LeaseRenewer(

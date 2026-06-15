@@ -1,19 +1,19 @@
 # dislock
 
-`dislock` is a small PostgreSQL-backed distributed lock library and CLI for cron jobs and one-off commands.
+**PostgreSQL-backed distributed locks for cron jobs and one-off commands.**
 
-It supports two complementary lock modes:
+`dislock` prevents the same job from running twice across machines using a single Postgres table. It ships as both a Python library (sync and async) and a CLI wrapper for any shell command.
 
-- `slot`: allows long-running jobs to overlap across schedule slots, but prevents duplicate starts within the same slot
-- `lease`: prevents overlaps entirely by holding a renewable runtime lock until the command exits
+## Lock modes
 
-## Features
+Two complementary modes, usable alone or together:
 
-- library API for embedding lock logic in Python code
-- CLI entrypoint for wrapping any shell command
-- PostgreSQL `INSERT ... ON CONFLICT` based lock acquisition
-- renewable runtime leases for long-running jobs
-- configurable table name, lease TTL, and heartbeat interval
+| Mode | Behavior | Use when |
+|------|----------|----------|
+| **slot** | One lock per schedule slot. Acquired at start, held until the next cron boundary. Long runs may overlap across slots, but duplicate starts within the same slot are rejected. | You want at most one start per scheduled tick. |
+| **lease** | One renewable lock held for the entire runtime of the job (heartbeat-renewed TTL). Released when the command exits. | You want to fully prevent concurrent runs. |
+
+Combining `slot,lease` gives both guarantees: `slot` is acquired first (outermost) and released last.
 
 ## Installation
 
@@ -21,15 +21,15 @@ It supports two complementary lock modes:
 pip install dislock
 ```
 
-Or from the repository:
+From the repository:
 
 ```bash
-pip install -e .
+pip install -e ".[dev]"
 ```
 
-## Required PostgreSQL schema
+Requires Python ≥ 3.10. Runtime dependencies: `psycopg[binary]>=3.1`, `croniter>=2.0.5`.
 
-Create a table with a unique `key`:
+## Required PostgreSQL schema
 
 ```sql
 CREATE TABLE key_value (
@@ -39,9 +39,15 @@ CREATE TABLE key_value (
 );
 ```
 
-You can point `dislock` to a different table through `LOCK_TABLE`. Both `table` and `schema.table` are supported.
+Lock rows use prefixed keys: `cronjob-lock:slot:<lock_key>` and `cronjob-lock:lease:<lock_key>`. The `value` column holds `hostname:pid` (the owner), used as the optimistic-concurrency guard for renewals and expiry.
 
-## CLI usage
+Point `dislock` at a different table via `LOCK_TABLE` (library: `table_parts`). Both `table` and `schema.table` are supported.
+
+---
+
+## 1. CLI usage
+
+Wrap any command. The first argument is the **name of the env var** that holds the database URL; the rest is the command to run.
 
 ```bash
 export DATABASE_URL="postgresql://user:pass@localhost:5432/app"
@@ -51,26 +57,61 @@ export CRON_SCHEDULE="0 3 * * *"
 dislock DATABASE_URL python3 worker.py
 ```
 
+### Slot only (default)
+
+```bash
+LOCK_KEY=daily-report CRON_SCHEDULE="0 3 * * *" \
+  dislock DATABASE_URL python3 worker.py
+```
+
+### Lease only
+
+```bash
+LOCK_KEY=importer LOCK_STRATEGY=lease RUN_LOCK_TTL_SECONDS=120 \
+  dislock DATABASE_URL python3 importer.py
+```
+
+### Slot + lease combined
+
+```bash
+LOCK_KEY=etl LOCK_STRATEGY=slot,lease \
+  CRON_SCHEDULE="*/15 * * * *" RUN_LOCK_TTL_SECONDS=60 \
+  dislock DATABASE_URL python3 etl.py
+```
+
 ### Environment variables
 
-- `LOCK_KEY` (required): logical lock namespace
-- `CRON_SCHEDULE` (required for `slot`): cron expression used to calculate the next slot boundary
-- `LOCK_STRATEGY` (optional): `slot`, `lease`, or `slot,lease`; default is `slot`
-- `LOCK_TABLE` (optional): lock table name; default is `key_value`
-- `RUN_LOCK_TTL_SECONDS` (optional): lease TTL in seconds; default is `60`
-- `LOCK_LEASE_INTERVAL` (optional): heartbeat interval in seconds
-- `CRONJOB_LOCK_LOG_LEVEL` (optional): `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| *(first CLI arg)* | yes | — | Name of the env var holding the DB URL |
+| `LOCK_KEY` | yes | — | Logical lock namespace |
+| `CRON_SCHEDULE` | for `slot` | — | Cron expression used to compute the next slot boundary |
+| `LOCK_STRATEGY` | no | `slot` | `slot`, `lease`, or `slot,lease` |
+| `LOCK_TABLE` | no | `key_value` | Lock table; `table` or `schema.table` |
+| `RUN_LOCK_TTL_SECONDS` | for `lease` | `60` | Lease TTL in seconds |
+| `LOCK_LEASE_INTERVAL` | no | derived¹ | Heartbeat interval in seconds (must be ≤ TTL) |
+| `CRONJOB_LOCK_LOG_LEVEL` | no | — | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
+
+¹ Derived as `clamp(TTL × 0.3, 1.0s, 10.0s)`.
 
 ### Exit codes
 
-- `0`: command succeeded, or lock was already held by another process
-- `1`: unexpected runtime failure
-- `2`: invalid configuration or CLI usage
+| Code | Meaning |
+|------|---------|
+| `0` | Command succeeded, **or** the lock was already held by another process (expected) |
+| `1` | Unexpected runtime failure |
+| `2` | Invalid configuration or CLI usage |
 
-## Python API
+The wrapped command's own non-zero exit code is propagated as-is.
+
+---
+
+## 2. Python API — high level
+
+`run_with_locks` builds the locks, enters them, runs the command, and returns its exit code.
 
 ```python
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, UTC
 
 from dislock import LockContext, run_with_locks
 
@@ -79,7 +120,7 @@ context = LockContext(
     table_parts=["key_value"],
     lock_key="daily-report",
     owner="host:12345",
-    next_run_time=datetime.utcnow() + timedelta(hours=1),
+    next_run_time=datetime.now(UTC) + timedelta(hours=1),
 )
 
 exit_code = run_with_locks(
@@ -89,23 +130,169 @@ exit_code = run_with_locks(
 )
 ```
 
-For direct lock management, `SlotLock` and `LeaseLock` are also exported from the package.
+`strategies` is normalized to `("slot", "lease")` order regardless of input.
+
+---
+
+## 3. Python API — direct context managers (sync)
+
+Use the locks directly to guard arbitrary Python code instead of a subprocess.
+
+### SlotLock
+
+```python
+from datetime import datetime, timedelta, UTC
+
+from dislock import LockContext, SlotLock
+from dislock import LockNotAcquiredError
+
+context = LockContext(
+    url="postgresql://user:pass@localhost:5432/app",
+    table_parts=["key_value"],
+    lock_key="daily-report",
+    owner="host:12345",
+    next_run_time=datetime.now(UTC) + timedelta(hours=1),
+)
+
+try:
+    with SlotLock(context):
+        run_my_job()
+except LockNotAcquiredError:
+    pass  # another process already owns this slot
+```
+
+### LeaseLock
+
+`run_ttl_seconds` and `lease_interval_seconds` are required; a daemon thread renews the lease until the block exits.
+
+```python
+from dislock import LockContext, LeaseLock
+
+context = LockContext(
+    url="postgresql://user:pass@localhost:5432/app",
+    table_parts=["key_value"],
+    lock_key="importer",
+    owner="host:12345",
+    run_ttl_seconds=120.0,
+    lease_interval_seconds=30.0,
+)
+
+with LeaseLock(context):
+    run_long_job()
+```
+
+### Combining via acquire_locks
+
+`acquire_locks` is a single context manager that enters every requested lock in the correct order (`slot` outermost) and releases them on exit — no `ExitStack` boilerplate.
+
+```python
+from dislock import LockContext, acquire_locks
+
+with acquire_locks(context, strategies=("slot", "lease")):
+    run_my_job()
+```
+
+`run_with_locks` is just `acquire_locks` wrapped around a subprocess.
+
+---
+
+## 4. Python API — async context managers
+
+The async API lives in `dislock.aio` and mirrors the sync names one-to-one
+(`SlotLock`, `LeaseLock`, `acquire_locks`, `build_locks`) — no `Async` prefix,
+the module is the namespace. It uses `psycopg.AsyncConnection`; the lease is
+renewed by an asyncio task.
+
+```python
+import asyncio
+
+from dislock import LockContext
+from dislock.aio import LeaseLock
+
+
+async def main() -> None:
+    context = LockContext(
+        url="postgresql://user:pass@localhost:5432/app",
+        table_parts=["key_value"],
+        lock_key="importer",
+        owner="host:12345",
+        run_ttl_seconds=120.0,
+        lease_interval_seconds=30.0,
+    )
+
+    async with LeaseLock(context):
+        await run_long_job()
+
+
+asyncio.run(main())
+```
+
+`dislock.aio.SlotLock` requires `next_run_time` and raises `LockNotAcquiredError` on conflict, same as the sync variant.
+
+To combine modes, use `dislock.aio.acquire_locks`:
+
+```python
+from dislock import LockContext
+from dislock import aio
+
+async with aio.acquire_locks(context, strategies=("slot", "lease")):
+    await run_my_job()
+```
+
+---
+
+## `LockContext` fields
+
+| Field | Type | Required for | Description |
+|-------|------|--------------|-------------|
+| `url` | `str` | all | Postgres DSN (redacted in `repr`) |
+| `table_parts` | `list[str]` | all | Table name parts, e.g. `["public", "key_value"]` |
+| `lock_key` | `str` | all | Logical lock namespace |
+| `owner` | `str` | all | Owner token, e.g. `hostname:pid` |
+| `next_run_time` | `datetime \| None` | slot | Slot expiry (next cron boundary) |
+| `run_ttl_seconds` | `float \| None` | lease | Lease TTL |
+| `lease_interval_seconds` | `float \| None` | lease | Heartbeat cadence (≤ TTL) |
+| `schedule` | `str \| None` | — | Cron expression (informational) |
+
+## Exceptions
+
+All exported from `dislock`:
+
+- `DislockError` — base class
+- `ConfigurationError` — invalid lock configuration
+- `LockNotAcquiredError` — lock already owned by another process
+
+## Public API
+
+**`dislock`** (sync): `SlotLock`, `LeaseLock`, `LockContext`, `acquire_locks`, `build_locks`, `run_with_locks`, `ConfigurationError`, `DislockError`, `LockNotAcquiredError`.
+
+**`dislock.aio`** (async): `SlotLock`, `LeaseLock`, `acquire_locks`, `build_locks` — same names, same signatures, async context managers.
+
+## How it works
+
+- Acquisition is a single atomic `INSERT ... ON CONFLICT DO UPDATE ... WHERE expire_at <= NOW()` — no SELECT before INSERT.
+- Lease renewal runs `UPDATE ... WHERE key = %s AND value = %s` at `lease_interval_seconds` cadence; ownership is verified by the `value` guard.
+- The renewer uses a monotonic local deadline, independent of wall-clock or DB-time drift.
+- On exit, the lease is expired via a **second** connection so cleanup never mixes with the main connection's commit state.
 
 ## Development
 
-Run the unit test suite:
-
 ```bash
-pytest -v
-```
+# Install with dev dependencies
+uv pip install -e ".[dev]"
 
-Run the full test suite against PostgreSQL with Docker Compose:
+# Unit tests
+pytest -v tests/unit
 
-```bash
+# A single test
+pytest tests/unit/test_core.py::test_normalize_lock_strategies_puts_slot_before_lease
+
+# Integration tests against a real PostgreSQL (Docker)
 docker compose -f docker-compose.tests.yml up --abort-on-container-exit --exit-code-from tests
-```
 
-This starts a disposable PostgreSQL container, installs the project into a test runner container, and executes all tests.
+# Integration tests only (requires TEST_DATABASE_URL)
+pytest -m integration tests/integration
+```
 
 ## License
 
