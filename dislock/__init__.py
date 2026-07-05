@@ -5,7 +5,7 @@ import logging
 from .core import (
     LeaseLock,
     LockContext,
-    SlotLock,
+    ScheduleLock,
     acquire_locks,
     build_locks,
     run_with_locks,
@@ -20,7 +20,7 @@ __all__ = [
     "LeaseLock",
     "LockContext",
     "LockNotAcquiredError",
-    "SlotLock",
+    "ScheduleLock",
     "acquire_locks",
     "build_locks",
     "run_with_locks",

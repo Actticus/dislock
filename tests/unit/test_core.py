@@ -4,7 +4,7 @@ from dislock.core import (
     LeaseLock,
     LeaseRenewer,
     LockContext,
-    SlotLock,
+    ScheduleLock,
     build_locks,
     normalize_lock_strategies,
     parse_table_name,
@@ -22,11 +22,11 @@ def test_parse_table_name(raw, expected):
     assert parse_table_name(raw) == expected
 
 
-def test_normalize_lock_strategies_puts_slot_before_lease():
-    assert normalize_lock_strategies(["lease", "slot"]) == ("slot", "lease")
+def test_normalize_lock_strategies_puts_schedule_before_lease():
+    assert normalize_lock_strategies(["lease", "schedule"]) == ("schedule", "lease")
 
 
-def test_build_locks_puts_slot_lock_before_lease_lock():
+def test_build_locks_puts_schedule_lock_before_lease_lock():
     context = LockContext(
         url="postgresql://example",
         table_parts=["key_value"],
@@ -36,9 +36,9 @@ def test_build_locks_puts_slot_lock_before_lease_lock():
         lease_interval_seconds=10.0,
     )
 
-    locks = build_locks(context, ["lease", "slot"])
+    locks = build_locks(context, ["lease", "schedule"])
 
-    assert [type(lock) for lock in locks] == [SlotLock, LeaseLock]
+    assert [type(lock) for lock in locks] == [ScheduleLock, LeaseLock]
 
 
 def test_lease_renewer_reuses_single_connection(monkeypatch):

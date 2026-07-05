@@ -52,9 +52,9 @@ def require_cli_dependencies() -> None:
 
 
 def parse_lock_strategies(raw: str | None) -> tuple[str, ...]:
-    strategies = frozenset((raw or "slot").strip().lower().split(","))
-    if not strategies.issubset({"slot", "lease"}):
-        raise ConfigurationError(f"LOCK_STRATEGY must contain only 'slot' or 'lease' (got {raw!r}).")
+    strategies = frozenset((raw or "schedule").strip().lower().split(","))
+    if not strategies.issubset({"schedule", "lease"}):
+        raise ConfigurationError(f"LOCK_STRATEGY must contain only 'schedule' or 'lease' (got {raw!r}).")
     return normalize_lock_strategies(strategies)
 
 
@@ -62,7 +62,7 @@ def build_context_from_env(url_env_name: str) -> tuple[tuple[str, ...], LockCont
     require_cli_dependencies()
     lock_table_raw = os.environ.get("LOCK_TABLE", "key_value")
     url = require_env(url_env_name)
-    lock_strategies = parse_lock_strategies(os.environ.get("LOCK_STRATEGY", "slot"))
+    lock_strategies = parse_lock_strategies(os.environ.get("LOCK_STRATEGY", "schedule"))
 
     lease_ttl_seconds = None
     lease_interval_seconds = None
@@ -82,7 +82,7 @@ def build_context_from_env(url_env_name: str) -> tuple[tuple[str, ...], LockCont
 
     schedule = None
     next_run_time = None
-    if "slot" in lock_strategies:
+    if "schedule" in lock_strategies:
         schedule = require_env("CRON_SCHEDULE")
         connection = None
         try:

@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 import psycopg
 
-from dislock import LeaseLock, LockContext, LockNotAcquiredError, SlotLock
+from dislock import LeaseLock, LockContext, LockNotAcquiredError, ScheduleLock
 from dislock.core import get_db_time
 
 pytestmark = pytest.mark.integration
@@ -83,12 +83,12 @@ def _fetch_expire_at(db_url: str, table_name: str, key: str):
         conn.close()
 
 
-def test_slot_lock_blocks_second_owner(lock_context_factory):
+def test_schedule_lock_blocks_second_owner(lock_context_factory):
     context = lock_context_factory()
 
-    with SlotLock(context):
+    with ScheduleLock(context):
         with pytest.raises(LockNotAcquiredError):
-            with SlotLock(
+            with ScheduleLock(
                 LockContext(
                     url=context.url,
                     table_parts=context.table_parts,

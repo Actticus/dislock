@@ -10,10 +10,10 @@ Two complementary modes, usable alone or together:
 
 | Mode | Behavior | Use when |
 |------|----------|----------|
-| **slot** | One lock per schedule slot. Acquired at start, held until the next cron boundary. Long runs may overlap across slots, but duplicate starts within the same slot are rejected. | You want at most one start per scheduled tick. |
+| **schedule** | One lock per schedule slot. Acquired at start, held until the next cron boundary. Long runs may overlap across slots, but duplicate starts within the same slot are rejected. | You want at most one start per scheduled tick. |
 | **lease** | One renewable lock held for the entire runtime of the job (heartbeat-renewed TTL). Released when the command exits. | You want to fully prevent concurrent runs. |
 
-Combining `slot,lease` gives both guarantees: `slot` is acquired first (outermost) and released last.
+Combining `schedule,lease` gives both guarantees: `schedule` is acquired first (outermost) and released last.
 
 ## Installation
 
@@ -39,7 +39,7 @@ CREATE TABLE key_value (
 );
 ```
 
-Lock rows use prefixed keys: `cronjob-lock:slot:<lock_key>` and `cronjob-lock:lease:<lock_key>`. The `value` column holds `hostname:pid` (the owner), used as the optimistic-concurrency guard for renewals and expiry.
+Lock rows use prefixed keys: `cronjob-lock:schedule:<lock_key>` and `cronjob-lock:lease:<lock_key>`. The `value` column holds `hostname:pid` (the owner), used as the optimistic-concurrency guard for renewals and expiry.
 
 Point `dislock` at a different table via `LOCK_TABLE` (library: `table_parts`). Both `table` and `schema.table` are supported.
 
@@ -57,7 +57,7 @@ export CRON_SCHEDULE="0 3 * * *"
 dislock DATABASE_URL python3 worker.py
 ```
 
-### Slot only (default)
+### Schedule only (default)
 
 ```bash
 LOCK_KEY=daily-report CRON_SCHEDULE="0 3 * * *" \
@@ -71,10 +71,10 @@ LOCK_KEY=importer LOCK_STRATEGY=lease RUN_LOCK_TTL_SECONDS=120 \
   dislock DATABASE_URL python3 importer.py
 ```
 
-### Slot + lease combined
+### Schedule + lease combined
 
 ```bash
-LOCK_KEY=etl LOCK_STRATEGY=slot,lease \
+LOCK_KEY=etl LOCK_STRATEGY=schedule,lease \
   CRON_SCHEDULE="*/15 * * * *" RUN_LOCK_TTL_SECONDS=60 \
   dislock DATABASE_URL python3 etl.py
 ```
@@ -85,8 +85,8 @@ LOCK_KEY=etl LOCK_STRATEGY=slot,lease \
 |----------|----------|---------|-------------|
 | *(first CLI arg)* | yes | — | Name of the env var holding the DB URL |
 | `LOCK_KEY` | yes | — | Logical lock namespace |
-| `CRON_SCHEDULE` | for `slot` | — | Cron expression used to compute the next slot boundary |
-| `LOCK_STRATEGY` | no | `slot` | `slot`, `lease`, or `slot,lease` |
+| `CRON_SCHEDULE` | for `schedule` | — | Cron expression used to compute the next slot boundary |
+| `LOCK_STRATEGY` | no | `schedule` | `schedule`, `lease`, or `schedule,lease` |
 | `LOCK_TABLE` | no | `key_value` | Lock table; `table` or `schema.table` |
 | `RUN_LOCK_TTL_SECONDS` | for `lease` | `60` | Lease TTL in seconds |
 | `LOCK_LEASE_INTERVAL` | no | derived¹ | Heartbeat interval in seconds (must be ≤ TTL) |
@@ -126,11 +126,11 @@ context = LockContext(
 exit_code = run_with_locks(
     ["python3", "worker.py"],
     context=context,
-    strategies=("slot",),
+    strategies=("schedule",),
 )
 ```
 
-`strategies` is normalized to `("slot", "lease")` order regardless of input.
+`strategies` is normalized to `("schedule", "lease")` order regardless of input.
 
 ---
 
@@ -138,12 +138,12 @@ exit_code = run_with_locks(
 
 Use the locks directly to guard arbitrary Python code instead of a subprocess.
 
-### SlotLock
+### ScheduleLock
 
 ```python
 from datetime import datetime, timedelta, UTC
 
-from dislock import LockContext, SlotLock
+from dislock import LockContext, ScheduleLock
 from dislock import LockNotAcquiredError
 
 context = LockContext(
@@ -155,10 +155,10 @@ context = LockContext(
 )
 
 try:
-    with SlotLock(context):
+    with ScheduleLock(context):
         run_my_job()
 except LockNotAcquiredError:
-    pass  # another process already owns this slot
+    pass  # another process already owns this schedule slot
 ```
 
 ### LeaseLock
@@ -183,12 +183,12 @@ with LeaseLock(context):
 
 ### Combining via acquire_locks
 
-`acquire_locks` is a single context manager that enters every requested lock in the correct order (`slot` outermost) and releases them on exit — no `ExitStack` boilerplate.
+`acquire_locks` is a single context manager that enters every requested lock in the correct order (`schedule` outermost) and releases them on exit — no `ExitStack` boilerplate.
 
 ```python
 from dislock import LockContext, acquire_locks
 
-with acquire_locks(context, strategies=("slot", "lease")):
+with acquire_locks(context, strategies=("schedule", "lease")):
     run_my_job()
 ```
 
@@ -199,7 +199,7 @@ with acquire_locks(context, strategies=("slot", "lease")):
 ## 4. Python API — async context managers
 
 The async API lives in `dislock.aio` and mirrors the sync names one-to-one
-(`SlotLock`, `LeaseLock`, `acquire_locks`, `build_locks`) — no `Async` prefix,
+(`ScheduleLock`, `LeaseLock`, `acquire_locks`, `build_locks`) — no `Async` prefix,
 the module is the namespace. It uses `psycopg.AsyncConnection`; the lease is
 renewed by an asyncio task.
 
@@ -227,7 +227,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`dislock.aio.SlotLock` requires `next_run_time` and raises `LockNotAcquiredError` on conflict, same as the sync variant.
+`dislock.aio.ScheduleLock` requires `next_run_time` and raises `LockNotAcquiredError` on conflict, same as the sync variant.
 
 To combine modes, use `dislock.aio.acquire_locks`:
 
@@ -235,7 +235,7 @@ To combine modes, use `dislock.aio.acquire_locks`:
 from dislock import LockContext
 from dislock import aio
 
-async with aio.acquire_locks(context, strategies=("slot", "lease")):
+async with aio.acquire_locks(context, strategies=("schedule", "lease")):
     await run_my_job()
 ```
 
@@ -249,7 +249,7 @@ async with aio.acquire_locks(context, strategies=("slot", "lease")):
 | `table_parts` | `list[str]` | all | Table name parts, e.g. `["public", "key_value"]` |
 | `lock_key` | `str` | all | Logical lock namespace |
 | `owner` | `str` | all | Owner token, e.g. `hostname:pid` |
-| `next_run_time` | `datetime \| None` | slot | Slot expiry (next cron boundary) |
+| `next_run_time` | `datetime \| None` | schedule | Slot expiry (next cron boundary) |
 | `run_ttl_seconds` | `float \| None` | lease | Lease TTL |
 | `lease_interval_seconds` | `float \| None` | lease | Heartbeat cadence (≤ TTL) |
 | `schedule` | `str \| None` | — | Cron expression (informational) |
@@ -264,9 +264,9 @@ All exported from `dislock`:
 
 ## Public API
 
-**`dislock`** (sync): `SlotLock`, `LeaseLock`, `LockContext`, `acquire_locks`, `build_locks`, `run_with_locks`, `ConfigurationError`, `DislockError`, `LockNotAcquiredError`.
+**`dislock`** (sync): `ScheduleLock`, `LeaseLock`, `LockContext`, `acquire_locks`, `build_locks`, `run_with_locks`, `ConfigurationError`, `DislockError`, `LockNotAcquiredError`.
 
-**`dislock.aio`** (async): `SlotLock`, `LeaseLock`, `acquire_locks`, `build_locks` — same names, same signatures, async context managers.
+**`dislock.aio`** (async): `ScheduleLock`, `LeaseLock`, `acquire_locks`, `build_locks` — same names, same signatures, async context managers.
 
 ## How it works
 
@@ -285,7 +285,7 @@ uv pip install -e ".[dev]"
 pytest -v tests/unit
 
 # A single test
-pytest tests/unit/test_core.py::test_normalize_lock_strategies_puts_slot_before_lease
+pytest tests/unit/test_core.py::test_normalize_lock_strategies_puts_schedule_before_lease
 
 # Integration tests against a real PostgreSQL (Docker)
 docker compose -f docker-compose.tests.yml up --abort-on-container-exit --exit-code-from tests

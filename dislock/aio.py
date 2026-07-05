@@ -112,31 +112,31 @@ async def close_connection(conn: Any) -> None:
         logger.error("Failed to close connection", extra={"error": str(exc)}, exc_info=True)
 
 
-class SlotLock:
+class ScheduleLock:
     """One lock per schedule slot. Async context manager."""
 
     def __init__(self, context: LockContext) -> None:
         self.context = context
         self.connection: Any = None
 
-    async def __aenter__(self) -> SlotLock:
+    async def __aenter__(self) -> ScheduleLock:
         require_psycopg()
-        logger.info("Connecting to database for slot-lock")
+        logger.info("Connecting to database for schedule-lock")
         self.connection = await psycopg.AsyncConnection.connect(self.context.url, autocommit=False)
 
-        acquired_slot, slot_expire_at = await try_acquire_lock(
+        acquired_schedule, schedule_expire_at = await try_acquire_lock(
             conn=self.connection,
             table_parts=self.context.table_parts,
-            key=self.context.slot_key,
+            key=self.context.schedule_key,
             expire_at=self.context.next_run_time,
             value=self.context.owner,
         )
         await self.connection.commit()
 
-        if not acquired_slot:
+        if not acquired_schedule:
             await close_connection(self.connection)
             raise LockNotAcquiredError(
-                f"Slot already taken for {self.context.slot_key} until {slot_expire_at!s}."
+                f"Schedule already taken for {self.context.schedule_key} until {schedule_expire_at!s}."
             )
         return self
 
@@ -367,9 +367,9 @@ class LeaseLock:
                 pass
 
 
-def build_locks(context: LockContext, strategies: Iterable[str]) -> list[SlotLock | LeaseLock]:
-    lock_mapping: dict[str, type[SlotLock] | type[LeaseLock]] = {
-        "slot": SlotLock,
+def build_locks(context: LockContext, strategies: Iterable[str]) -> list[ScheduleLock | LeaseLock]:
+    lock_mapping: dict[str, type[ScheduleLock] | type[LeaseLock]] = {
+        "schedule": ScheduleLock,
         "lease": LeaseLock,
     }
     return [lock_mapping[strategy](context) for strategy in normalize_lock_strategies(strategies)]

@@ -27,7 +27,7 @@ MIN_LEASE_INTERVAL_SECONDS = 1.0
 MAX_LEASE_INTERVAL_SECONDS = 10.0
 LEASE_RATIO = 0.3
 LEASE_TTL = 60.0
-LOCK_ORDER = ("slot", "lease")
+LOCK_ORDER = ("schedule", "lease")
 
 logging.getLogger("dislock").addHandler(logging.NullHandler())
 logger = logging.getLogger(__name__)
@@ -176,8 +176,8 @@ class LockContext:
     next_run_time: datetime | None = None
 
     @property
-    def slot_key(self) -> str:
-        return f"cronjob-lock:slot:{self.lock_key}"
+    def schedule_key(self) -> str:
+        return f"cronjob-lock:schedule:{self.lock_key}"
 
     @property
     def lease_key(self) -> str:
@@ -203,27 +203,27 @@ class BaseLock:
         self.connection: Connection[Any] | None = None
 
 
-class SlotLock(BaseLock):
+class ScheduleLock(BaseLock):
     """One lock per schedule slot."""
 
-    def __enter__(self) -> SlotLock:
+    def __enter__(self) -> ScheduleLock:
         require_psycopg()
-        logger.info("Connecting to database for slot-lock...")
+        logger.info("Connecting to database for schedule-lock...")
         self.connection = psycopg.connect(self.context.url, autocommit=False)
 
-        acquired_slot, slot_expire_at = try_acquire_lock(
+        acquired_schedule, schedule_expire_at = try_acquire_lock(
             conn=self.connection,
             table_parts=self.context.table_parts,
-            key=self.context.slot_key,
+            key=self.context.schedule_key,
             expire_at=self.context.next_run_time,
             value=self.context.owner,
         )
         self.connection.commit()
 
-        if not acquired_slot:
+        if not acquired_schedule:
             close_connection(self.connection)
             raise LockNotAcquiredError(
-                f"Slot already taken for {self.context.slot_key} until {slot_expire_at!s}."
+                f"Schedule already taken for {self.context.schedule_key} until {schedule_expire_at!s}."
             )
         return self
 
@@ -415,7 +415,7 @@ class LeaseLock(BaseLock):
 
 def build_locks(context: LockContext, strategies: Iterable[str]) -> list[BaseLock]:
     lock_mapping = {
-        "slot": SlotLock,
+        "schedule": ScheduleLock,
         "lease": LeaseLock,
     }
     return [lock_mapping[strategy](context) for strategy in normalize_lock_strategies(strategies)]

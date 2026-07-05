@@ -4,19 +4,19 @@ import dislock.cli as cli
 from dislock.exceptions import ConfigurationError
 
 
-def test_parse_lock_strategies_defaults_to_slot():
-    assert cli.parse_lock_strategies(None) == ("slot",)
+def test_parse_lock_strategies_defaults_to_schedule():
+    assert cli.parse_lock_strategies(None) == ("schedule",)
 
 
 def test_parse_lock_strategies_supports_multiple_values():
-    assert cli.parse_lock_strategies("lease,slot") == ("slot", "lease")
+    assert cli.parse_lock_strategies("lease,schedule") == ("schedule", "lease")
 
 
 def test_parse_lock_strategies_rejects_invalid_value():
     import pytest
 
     with pytest.raises(ConfigurationError):
-        cli.parse_lock_strategies("slot,unknown")
+        cli.parse_lock_strategies("schedule,unknown")
 
 
 def test_main_returns_usage_code_for_missing_args():
@@ -26,14 +26,14 @@ def test_main_returns_usage_code_for_missing_args():
 def test_main_runs_command(monkeypatch):
     run_with_locks = Mock(return_value=7)
 
-    monkeypatch.setattr(cli, "build_context_from_env", Mock(return_value=(("slot",), object())))
+    monkeypatch.setattr(cli, "build_context_from_env", Mock(return_value=(("schedule",), object())))
     monkeypatch.setattr(cli, "run_with_locks", run_with_locks)
 
     assert cli.main(["DATABASE_URL", "python3", "-V"]) == 7
     run_with_locks.assert_called_once()
 
 
-def test_build_context_from_env_builds_slot_context(monkeypatch):
+def test_build_context_from_env_builds_schedule_context(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://example")
     monkeypatch.setenv("LOCK_KEY", "demo")
     monkeypatch.setenv("CRON_SCHEDULE", "*/5 * * * *")
@@ -49,6 +49,6 @@ def test_build_context_from_env_builds_slot_context(monkeypatch):
 
     strategies, context = cli.build_context_from_env("DATABASE_URL")
 
-    assert strategies == ("slot",)
+    assert strategies == ("schedule",)
     assert context.lock_key == "demo"
     assert context.next_run_time == "next-run"
