@@ -1,13 +1,16 @@
 import pytest
 
+import dislock.core as core
 from dislock.core import (
     LeaseLock,
     LeaseRenewer,
     LockContext,
     ScheduleLock,
+    acquire_locks,
     build_locks,
     normalize_lock_strategies,
     parse_table_name,
+    resolve_jitter_delay,
 )
 
 
@@ -24,6 +27,60 @@ def test_parse_table_name(raw, expected):
 
 def test_normalize_lock_strategies_puts_schedule_before_lease():
     assert normalize_lock_strategies(["lease", "schedule"]) == ("schedule", "lease")
+
+
+@pytest.mark.parametrize(
+    ("max_seconds", "sample", "expected"),
+    [
+        (0.0, 0.5, 0.0),
+        (-1.0, 0.5, 0.0),
+        (30.0, 0.0, 0.0),
+        (30.0, 0.5, 15.0),
+        (30.0, 0.999, 29.97),
+    ],
+)
+def test_resolve_jitter_delay__maps_sample_into_window(max_seconds, sample, expected):
+    assert resolve_jitter_delay(max_seconds, sample) == pytest.approx(expected)
+
+
+def test_acquire_locks__jitters_before_entering_locks(monkeypatch):
+    order = []
+
+    monkeypatch.setattr(core, "apply_startup_jitter", lambda max_seconds: order.append(("jitter", max_seconds)))
+    monkeypatch.setattr(core, "build_locks", lambda context, strategies: [])
+
+    context = LockContext(
+        url="postgresql://example",
+        table_parts=["key_value"],
+        lock_key="demo",
+        owner="host:1",
+        jitter_max_seconds=12.0,
+    )
+
+    with acquire_locks(context, ["schedule"]):
+        order.append(("body", None))
+
+    assert order == [("jitter", 12.0), ("body", None)]
+
+
+def test_apply_startup_jitter__sleeps_resolved_delay(monkeypatch):
+    slept = []
+
+    monkeypatch.setattr(core.random, "random", lambda: 0.5)
+    monkeypatch.setattr(core, "sleep", slept.append)
+
+    assert core.apply_startup_jitter(10.0) == 5.0
+    assert slept == [5.0]
+
+
+def test_apply_startup_jitter__zero_max_does_not_sleep(monkeypatch):
+    slept = []
+
+    monkeypatch.setattr(core.random, "random", lambda: 0.5)
+    monkeypatch.setattr(core, "sleep", slept.append)
+
+    assert core.apply_startup_jitter(0.0) == 0.0
+    assert slept == []
 
 
 def test_build_locks_puts_schedule_lock_before_lease_lock():

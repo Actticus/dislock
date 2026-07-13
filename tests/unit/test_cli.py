@@ -19,6 +19,29 @@ def test_parse_lock_strategies_rejects_invalid_value():
         cli.parse_lock_strategies("schedule,unknown")
 
 
+def test_parse_jitter_seconds_defaults_to_zero():
+    assert cli.parse_jitter_seconds(None) == 0.0
+    assert cli.parse_jitter_seconds("  ") == 0.0
+
+
+def test_parse_jitter_seconds_parses_value():
+    assert cli.parse_jitter_seconds("30") == 30.0
+
+
+def test_parse_jitter_seconds_rejects_non_numeric():
+    import pytest
+
+    with pytest.raises(ConfigurationError):
+        cli.parse_jitter_seconds("soon")
+
+
+def test_parse_jitter_seconds_rejects_negative():
+    import pytest
+
+    with pytest.raises(ConfigurationError):
+        cli.parse_jitter_seconds("-1")
+
+
 def test_main_returns_usage_code_for_missing_args():
     assert cli.main([]) == 2
 
@@ -37,6 +60,7 @@ def test_build_context_from_env_builds_schedule_context(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://example")
     monkeypatch.setenv("LOCK_KEY", "demo")
     monkeypatch.setenv("CRON_SCHEDULE", "*/5 * * * *")
+    monkeypatch.setenv("LOCK_JITTER_SECONDS", "30")
 
     fake_psycopg = Mock()
     fake_croniter_module = Mock()
@@ -52,3 +76,4 @@ def test_build_context_from_env_builds_schedule_context(monkeypatch):
     assert strategies == ("schedule",)
     assert context.lock_key == "demo"
     assert context.next_run_time == "next-run"
+    assert context.jitter_max_seconds == 30.0

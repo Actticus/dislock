@@ -58,11 +58,25 @@ def parse_lock_strategies(raw: str | None) -> tuple[str, ...]:
     return normalize_lock_strategies(strategies)
 
 
+def parse_jitter_seconds(raw: str | None) -> float:
+    raw = (raw or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"LOCK_JITTER_SECONDS must be a number (got {raw!r}).") from exc
+    if value < 0.0:
+        raise ConfigurationError(f"LOCK_JITTER_SECONDS must be non-negative (got {value}).")
+    return value
+
+
 def build_context_from_env(url_env_name: str) -> tuple[tuple[str, ...], LockContext]:
     require_cli_dependencies()
     lock_table_raw = os.environ.get("LOCK_TABLE", "key_value")
     url = require_env(url_env_name)
     lock_strategies = parse_lock_strategies(os.environ.get("LOCK_STRATEGY", "schedule"))
+    jitter_max_seconds = parse_jitter_seconds(os.environ.get("LOCK_JITTER_SECONDS"))
 
     lease_ttl_seconds = None
     lease_interval_seconds = None
@@ -102,6 +116,7 @@ def build_context_from_env(url_env_name: str) -> tuple[tuple[str, ...], LockCont
         run_ttl_seconds=lease_ttl_seconds,
         lease_interval_seconds=lease_interval_seconds,
         next_run_time=next_run_time,
+        jitter_max_seconds=jitter_max_seconds,
     )
 
     logger.info("Lock strategies: %s", ", ".join(lock_strategies))

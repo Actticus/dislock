@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from time import monotonic
@@ -19,7 +20,7 @@ from ._queries import (
     renew_lease_query,
     require_psycopg,
 )
-from .core import LockContext, normalize_lock_strategies
+from .core import LockContext, normalize_lock_strategies, resolve_jitter_delay
 from .exceptions import LockNotAcquiredError
 
 LEASE_RENEWER_SHUTDOWN_TIMEOUT = 3.0
@@ -375,8 +376,17 @@ def build_locks(context: LockContext, strategies: Iterable[str]) -> list[Schedul
     return [lock_mapping[strategy](context) for strategy in normalize_lock_strategies(strategies)]
 
 
+async def apply_startup_jitter(max_seconds: float) -> float:
+    delay = resolve_jitter_delay(max_seconds, random.random())
+    if delay > 0.0:
+        logger.info("Applying startup jitter", extra={"delay": delay})
+        await asyncio.sleep(delay)
+    return delay
+
+
 @asynccontextmanager
 async def acquire_locks(context: LockContext, strategies: Iterable[str]) -> AsyncIterator[None]:
+    await apply_startup_jitter(context.jitter_max_seconds)
     async with AsyncExitStack() as stack:
         for lock in build_locks(context, strategies):
             await stack.enter_async_context(lock)

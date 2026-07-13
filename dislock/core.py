@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
+import random
 import subprocess
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 if TYPE_CHECKING:
@@ -57,6 +58,21 @@ def parse_table_name(raw: str | None) -> list[str]:
 def normalize_lock_strategies(strategies: Iterable[str]) -> tuple[str, ...]:
     strategy_set = set(strategies)
     return tuple(strategy for strategy in LOCK_ORDER if strategy in strategy_set)
+
+
+def resolve_jitter_delay(max_seconds: float, sample: float) -> float:
+    """Map a uniform sample in [0, 1) to a startup delay in [0, max_seconds]."""
+    if max_seconds <= 0.0:
+        return 0.0
+    return max_seconds * sample
+
+
+def apply_startup_jitter(max_seconds: float) -> float:
+    delay = resolve_jitter_delay(max_seconds, random.random())
+    if delay > 0.0:
+        logger.info("Applying startup jitter: %.3fs", delay)
+        sleep(delay)
+    return delay
 
 
 def get_db_time(conn: Any) -> datetime:
@@ -174,6 +190,7 @@ class LockContext:
     run_ttl_seconds: float | None = None
     lease_interval_seconds: float | None = None
     next_run_time: datetime | None = None
+    jitter_max_seconds: float = 0.0
 
     @property
     def schedule_key(self) -> str:
@@ -193,7 +210,8 @@ class LockContext:
             f"schedule={self.schedule!r}, "
             f"run_ttl_seconds={self.run_ttl_seconds!r}, "
             f"lease_interval_seconds={self.lease_interval_seconds!r}, "
-            f"next_run_time={self.next_run_time!r}"
+            f"next_run_time={self.next_run_time!r}, "
+            f"jitter_max_seconds={self.jitter_max_seconds!r}"
             ")"
         )
 
@@ -423,6 +441,7 @@ def build_locks(context: LockContext, strategies: Iterable[str]) -> list[BaseLoc
 
 @contextmanager
 def acquire_locks(context: LockContext, strategies: Iterable[str]) -> Iterator[None]:
+    apply_startup_jitter(context.jitter_max_seconds)
     with ExitStack() as stack:
         for lock in build_locks(context, strategies):
             stack.enter_context(lock)
