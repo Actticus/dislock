@@ -15,6 +15,10 @@ Two complementary modes, usable alone or together:
 
 Combining `schedule,lease` gives both guarantees: `schedule` is acquired first (outermost) and released last.
 
+### Startup jitter
+
+Before any lock is acquired, `dislock` can sleep for a random delay in `[0, jitter_max_seconds]`. This spreads the thundering herd of identical cron jobs firing on the same boundary across many machines. Disabled by default (`0.0`); set `LOCK_JITTER_SECONDS` (CLI) or `LockContext.jitter_max_seconds` (library). It applies to both the sync and async `acquire_locks`.
+
 ## Installation
 
 ```bash
@@ -24,7 +28,7 @@ pip install dislock
 From the repository:
 
 ```bash
-pip install -e ".[dev]"
+uv sync
 ```
 
 Requires Python ≥ 3.10. Runtime dependencies: `psycopg[binary]>=3.1`, `croniter>=2.0.5`.
@@ -90,9 +94,12 @@ LOCK_KEY=etl LOCK_STRATEGY=schedule,lease \
 | `LOCK_TABLE` | no | `key_value` | Lock table; `table` or `schema.table` |
 | `RUN_LOCK_TTL_SECONDS` | for `lease` | `60` | Lease TTL in seconds |
 | `LOCK_LEASE_INTERVAL` | no | derived¹ | Heartbeat interval in seconds (must be ≤ TTL) |
-| `CRONJOB_LOCK_LOG_LEVEL` | no | — | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
+| `LOCK_JITTER_SECONDS` | no | `0.0` | Max startup delay; actual delay is uniform in `[0, value]` |
+| `CRONJOB_LOCK_LOG_LEVEL` | no | `WARNING` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`; an unrecognized value falls back to `WARNING` with a warning |
 
 ¹ Derived as `clamp(TTL × 0.3, 1.0s, 10.0s)`.
+
+`RUN_LOCK_TTL_SECONDS` and `LOCK_LEASE_INTERVAL` are read only when `lease` is among the strategies; `CRON_SCHEDULE` only when `schedule` is. A negative or non-numeric `LOCK_JITTER_SECONDS`, or an interval greater than the TTL, is a `ConfigurationError` (exit code `2`).
 
 ### Exit codes
 
@@ -253,6 +260,9 @@ async with aio.acquire_locks(context, strategies=("schedule", "lease")):
 | `run_ttl_seconds` | `float \| None` | lease | Lease TTL |
 | `lease_interval_seconds` | `float \| None` | lease | Heartbeat cadence (≤ TTL) |
 | `schedule` | `str \| None` | — | Cron expression (informational) |
+| `jitter_max_seconds` | `float` | — | Max startup delay before acquisition; defaults to `0.0` (no delay) |
+
+The dataclass is `frozen=True, kw_only=True`. Constructing `LeaseLock` (sync or async) without `run_ttl_seconds` and `lease_interval_seconds` raises `ValueError` at construction time, before any connection is opened.
 
 ## Exceptions
 
@@ -272,14 +282,16 @@ All exported from `dislock`:
 
 - Acquisition is a single atomic `INSERT ... ON CONFLICT DO UPDATE ... WHERE expire_at <= NOW()` — no SELECT before INSERT.
 - Lease renewal runs `UPDATE ... WHERE key = %s AND value = %s` at `lease_interval_seconds` cadence; ownership is verified by the `value` guard.
-- The renewer uses a monotonic local deadline, independent of wall-clock or DB-time drift.
-- On exit, the lease is expired via a **second** connection so cleanup never mixes with the main connection's commit state.
+- The renewer uses a monotonic local deadline, independent of wall-clock or DB-time drift. If a renewal lands after that deadline, loses the `value` guard, or raises, the renewer marks itself not-OK and stops.
+- On exit, the lease is expired via a **second** connection so cleanup never mixes with the main connection's commit state. Expiry is skipped when the renewer is not OK — the row may already belong to another process, so the `value` guard must not be overridden.
+- The renewer is given 3 s to stop on exit (thread `join` in sync, `wait_for` then `cancel` in async).
+- Schedule slot expiry uses the **database** clock: `next_run_time` is computed by `croniter` from `SELECT NOW()`, not from local time.
 
 ## Development
 
 ```bash
-# Install with dev dependencies
-uv pip install -e ".[dev]"
+# Install the package and the dev dependency group
+uv sync
 
 # Unit tests
 pytest -v tests/unit
