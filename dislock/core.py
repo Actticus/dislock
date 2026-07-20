@@ -6,9 +6,10 @@ import subprocess
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from threading import Event, Thread
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Any, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -22,30 +23,80 @@ from ._queries import (
     renew_lease_query,
     require_psycopg,
 )
-from .exceptions import LockNotAcquiredError
+from .exceptions import LeaseLostError, LockNotAcquiredError
 
 MIN_LEASE_INTERVAL_SECONDS = 1.0
 MAX_LEASE_INTERVAL_SECONDS = 10.0
 LEASE_RATIO = 0.3
 LEASE_TTL = 60.0
 LOCK_ORDER = ("schedule", "lease")
+LEASE_LOST_EXIT_CODE = 75
+COMMAND_POLL_INTERVAL_SECONDS = 0.5
+TERMINATE_GRACE_SECONDS = 10.0
 
 logging.getLogger("dislock").addHandler(logging.NullHandler())
 logger = logging.getLogger(__name__)
 
 
-def execute_command(cmd_parts: list[str]) -> int:
+class LeaseLossPolicy(str, Enum):
+    """What happens to the wrapped command when the lease can no longer be held."""
+
+    TERMINATE = "terminate"
+    CONTINUE = "continue"
+
+
+def raise_on_lease_loss(context: LockContext) -> None:
+    if context.lease_loss_policy is LeaseLossPolicy.CONTINUE:
+        logger.warning("Lease was lost during the guarded block: key=%s", context.lease_key)
+        return
+    raise LeaseLostError(
+        f"Lease {context.lease_key} was lost while the guarded block was running; "
+        "another process may have owned it concurrently."
+    )
+
+
+def terminate_command(process: subprocess.Popen[bytes]) -> int:
+    logger.error("Lease lost; terminating command: pid=%d", process.pid)
+    process.terminate()
+    try:
+        process.wait(timeout=TERMINATE_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        logger.error(
+            "Command still alive %.1fs after SIGTERM; killing: pid=%d",
+            TERMINATE_GRACE_SECONDS,
+            process.pid,
+        )
+        process.kill()
+        process.wait()
+    return LEASE_LOST_EXIT_CODE
+
+
+def wait_for_command(process: subprocess.Popen[bytes], abort: Event | None) -> int:
+    if abort is None:
+        return process.wait()
+
+    while not abort.is_set():
+        try:
+            return process.wait(timeout=COMMAND_POLL_INTERVAL_SECONDS)
+        except subprocess.TimeoutExpired:
+            continue
+    return terminate_command(process)
+
+
+def execute_command(cmd_parts: list[str], abort: Event | None = None) -> int:
     try:
         logger.info("Executing command: %s", " ".join(cmd_parts))
-        completed = subprocess.run(cmd_parts, check=True)
-        logger.info("Command completed with return code %d", completed.returncode)
-        return completed.returncode
-    except subprocess.CalledProcessError as exc:
-        logger.error("Command failed with return code %d: %s", exc.returncode, exc)
-        return exc.returncode
-    except Exception as exc:  # pragma: no cover
-        logger.error("Unexpected exception while running command: %s", exc, exc_info=True)
+        with subprocess.Popen(cmd_parts) as process:
+            returncode = wait_for_command(process, abort)
+    except OSError as exc:
+        logger.error("Could not start command: %s", exc, exc_info=True)
         return 1
+
+    if returncode == 0:
+        logger.info("Command completed with return code %d", returncode)
+    else:
+        logger.error("Command failed with return code %d", returncode)
+    return returncode
 
 
 def parse_table_name(raw: str | None) -> list[str]:
@@ -191,6 +242,7 @@ class LockContext:
     lease_interval_seconds: float | None = None
     next_run_time: datetime | None = None
     jitter_max_seconds: float = 0.0
+    lease_loss_policy: LeaseLossPolicy = LeaseLossPolicy.TERMINATE
 
     @property
     def schedule_key(self) -> str:
@@ -211,9 +263,11 @@ class LockContext:
             f"run_ttl_seconds={self.run_ttl_seconds!r}, "
             f"lease_interval_seconds={self.lease_interval_seconds!r}, "
             f"next_run_time={self.next_run_time!r}, "
-            f"jitter_max_seconds={self.jitter_max_seconds!r}"
+            f"jitter_max_seconds={self.jitter_max_seconds!r}, "
+            f"lease_loss_policy={self.lease_loss_policy.value!r}"
             ")"
         )
+
 
 class BaseLock:
     def __init__(self, context: LockContext) -> None:
@@ -260,6 +314,7 @@ class LeaseRenewer(Thread):
         owner_value: str,
         interval_seconds: float,
         stop_event: Event,
+        lost_event: Event,
     ) -> None:
         super().__init__(daemon=True)
         self.dsn = dsn
@@ -269,6 +324,7 @@ class LeaseRenewer(Thread):
         self.owner_value = owner_value
         self.interval_seconds = interval_seconds
         self.stop_event = stop_event
+        self.lost_event = lost_event
         self.ok = True
         self._clock = monotonic
         self.lease_deadline = 0.0
@@ -354,6 +410,8 @@ class LeaseRenewer(Thread):
             logger.error("Lease renew thread could not start/connect: %s", exc, exc_info=True)
             self.ok = False
         finally:
+            if not self.ok:
+                self.lost_event.set()
             close_connection(connection)
             logger.info("Lease renew thread stopped: key=%s ok=%s", self.run_key, self.ok)
 
@@ -368,6 +426,7 @@ class LeaseLock(BaseLock):
         if context.lease_interval_seconds is None:
             raise ValueError("LockContext.lease_interval_seconds is required for LeaseLock")
         self.stop_event = Event()
+        self.lease_lost = Event()
         self.lease_renewer = LeaseRenewer(
             dsn=context.url,
             table_parts=context.table_parts,
@@ -376,6 +435,7 @@ class LeaseLock(BaseLock):
             owner_value=context.owner,
             interval_seconds=context.lease_interval_seconds,
             stop_event=self.stop_event,
+            lost_event=self.lease_lost,
         )
 
     def __enter__(self) -> LeaseLock:
@@ -401,7 +461,7 @@ class LeaseLock(BaseLock):
         self.lease_renewer.start()
         return self
 
-    def __exit__(self, *_: object) -> bool:
+    def __exit__(self, exc_type: type[BaseException] | None, *_: object) -> bool:
         self.stop_event.set()
         self.lease_renewer.join(timeout=3.0)
         if not self.lease_renewer.ok:
@@ -428,6 +488,10 @@ class LeaseLock(BaseLock):
         finally:
             close_connection(self.connection)
             close_connection(other_connection)
+
+        # Only when the block itself succeeded: an in-flight exception is the more useful signal.
+        if exc_type is None and self.lease_lost.is_set():
+            raise_on_lease_loss(self.context)
         return False
 
 
@@ -439,15 +503,35 @@ def build_locks(context: LockContext, strategies: Iterable[str]) -> list[BaseLoc
     return [lock_mapping[strategy](context) for strategy in normalize_lock_strategies(strategies)]
 
 
+@dataclass(frozen=True, kw_only=True)
+class LockSession:
+    """Handle yielded by `acquire_locks`. `lease_lost` is set when the lease can no longer be held."""
+
+    lease_lost: Event | None = None
+
+
+def resolve_lease_lost_event(
+    locks: Sequence[BaseLock], policy: LeaseLossPolicy
+) -> Event | None:
+    if policy is LeaseLossPolicy.CONTINUE:
+        return None
+    return next((lock.lease_lost for lock in locks if isinstance(lock, LeaseLock)), None)
+
+
 @contextmanager
-def acquire_locks(context: LockContext, strategies: Iterable[str]) -> Iterator[None]:
+def acquire_locks(context: LockContext, strategies: Iterable[str]) -> Iterator[LockSession]:
     apply_startup_jitter(context.jitter_max_seconds)
     with ExitStack() as stack:
-        for lock in build_locks(context, strategies):
-            stack.enter_context(lock)
-        yield
+        locks = [stack.enter_context(lock) for lock in build_locks(context, strategies)]
+        yield LockSession(
+            lease_lost=resolve_lease_lost_event(locks, context.lease_loss_policy)
+        )
 
 
 def run_with_locks(cmd_parts: list[str], context: LockContext, strategies: Iterable[str]) -> int:
-    with acquire_locks(context, strategies):
-        return execute_command(cmd_parts)
+    try:
+        with acquire_locks(context, strategies) as session:
+            return execute_command(cmd_parts, session.lease_lost)
+    except LeaseLostError as exc:
+        logger.error("%s", exc)
+        return LEASE_LOST_EXIT_CODE

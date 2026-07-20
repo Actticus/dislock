@@ -1,17 +1,24 @@
+from threading import Event, Timer
+
 import pytest
 
 import dislock.core as core
 from dislock.core import (
+    LEASE_LOST_EXIT_CODE,
     LeaseLock,
+    LeaseLossPolicy,
     LeaseRenewer,
     LockContext,
     ScheduleLock,
     acquire_locks,
     build_locks,
+    execute_command,
     normalize_lock_strategies,
     parse_table_name,
     resolve_jitter_delay,
+    resolve_lease_lost_event,
 )
+from dislock.exceptions import LeaseLostError
 
 
 @pytest.mark.parametrize(
@@ -153,6 +160,7 @@ def test_lease_renewer_reuses_single_connection(monkeypatch):
         owner_value="owner-1",
         interval_seconds=1.0,
         stop_event=FakeStopEvent([False, False, True]),
+        lost_event=Event(),
     )
 
     renewer.run()
@@ -197,6 +205,7 @@ def test_lease_renewer_marks_not_ok_when_monotonic_deadline_is_missed(monkeypatc
         return True
 
     clock_values = iter([100.0, 100.2, 101.4])
+    lost_event = Event()
 
     monkeypatch.setattr("dislock.core.psycopg", type("FakePsycopg", (), {"connect": staticmethod(fake_connect)}))
     monkeypatch.setattr("dislock.core.renew_lease", fake_renew_lease)
@@ -209,9 +218,153 @@ def test_lease_renewer_marks_not_ok_when_monotonic_deadline_is_missed(monkeypatc
         owner_value="owner-1",
         interval_seconds=0.2,
         stop_event=FakeStopEvent(),
+        lost_event=lost_event,
     )
     renewer._clock = lambda: next(clock_values)
 
     renewer.run()
 
     assert renewer.ok is False
+    assert lost_event.is_set() is True
+
+
+def test_resolve_lease_lost_event__continue_policy__returns_none():
+    context = LockContext(
+        url="postgresql://example",
+        table_parts=["key_value"],
+        lock_key="demo",
+        owner="host:1",
+        run_ttl_seconds=60.0,
+        lease_interval_seconds=10.0,
+    )
+    locks = build_locks(context, ["schedule", "lease"])
+
+    assert resolve_lease_lost_event(locks, LeaseLossPolicy.CONTINUE) is None
+
+
+def test_resolve_lease_lost_event__terminate_policy__returns_lease_lock_event():
+    context = LockContext(
+        url="postgresql://example",
+        table_parts=["key_value"],
+        lock_key="demo",
+        owner="host:1",
+        run_ttl_seconds=60.0,
+        lease_interval_seconds=10.0,
+    )
+    locks = build_locks(context, ["schedule", "lease"])
+
+    assert resolve_lease_lost_event(locks, LeaseLossPolicy.TERMINATE) is locks[1].lease_lost
+
+
+def test_resolve_lease_lost_event__no_lease_lock__returns_none():
+    context = LockContext(
+        url="postgresql://example",
+        table_parts=["key_value"],
+        lock_key="demo",
+        owner="host:1",
+    )
+    locks = build_locks(context, ["schedule"])
+
+    assert resolve_lease_lost_event(locks, LeaseLossPolicy.TERMINATE) is None
+
+
+def test_execute_command__abort_set_while_running__terminates_and_returns_lease_lost_code():
+    lease_lost = Event()
+    Timer(0.2, lease_lost.set).start()
+
+    assert execute_command(["sleep", "30"], lease_lost) == LEASE_LOST_EXIT_CODE
+
+
+def test_execute_command__command_exits_first__propagates_its_return_code():
+    assert execute_command(["sh", "-c", "exit 3"], Event()) == 3
+
+
+def test_execute_command__without_abort__propagates_return_code():
+    assert execute_command(["sh", "-c", "exit 0"]) == 0
+
+
+class FakeRenewer:
+    def __init__(self, ok):
+        self.ok = ok
+
+    def join(self, timeout):
+        return None
+
+
+def _lease_lock_with_lost_lease(monkeypatch, policy):
+    class FakeConnection:
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(
+        core,
+        "psycopg",
+        type("FakePsycopg", (), {"connect": staticmethod(lambda *_a, **_k: FakeConnection())}),
+    )
+
+    context = LockContext(
+        url="postgresql://example",
+        table_parts=["key_value"],
+        lock_key="demo",
+        owner="host:1",
+        run_ttl_seconds=60.0,
+        lease_interval_seconds=10.0,
+        lease_loss_policy=policy,
+    )
+    lock = LeaseLock(context)
+    lock.lease_renewer = FakeRenewer(ok=False)
+    lock.lease_lost.set()
+    return lock
+
+
+def test_lease_lock_exit__lease_lost_and_block_succeeded__raises(monkeypatch):
+    lock = _lease_lock_with_lost_lease(monkeypatch, LeaseLossPolicy.TERMINATE)
+
+    with pytest.raises(LeaseLostError):
+        lock.__exit__(None, None, None)
+
+
+def test_lease_lock_exit__continue_policy__does_not_raise(monkeypatch):
+    lock = _lease_lock_with_lost_lease(monkeypatch, LeaseLossPolicy.CONTINUE)
+
+    assert lock.__exit__(None, None, None) is False
+
+
+def test_lease_lock_exit__block_already_failing__does_not_mask_exception(monkeypatch):
+    lock = _lease_lock_with_lost_lease(monkeypatch, LeaseLossPolicy.TERMINATE)
+
+    assert lock.__exit__(ValueError, ValueError("boom"), None) is False
+
+
+def test_lease_lock_exit__lease_held__does_not_raise(monkeypatch):
+    lock = _lease_lock_with_lost_lease(monkeypatch, LeaseLossPolicy.TERMINATE)
+    lock.lease_renewer = FakeRenewer(ok=True)
+    lock.lease_lost.clear()
+
+    assert lock.__exit__(None, None, None) is False
+
+
+def test_run_with_locks__lease_lost_on_exit__returns_lease_lost_code(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_acquire_locks(_context, _strategies):
+        yield core.LockSession(lease_lost=Event())
+        raise LeaseLostError("lease gone")
+
+    monkeypatch.setattr(core, "acquire_locks", fake_acquire_locks)
+
+    context = LockContext(
+        url="postgresql://example",
+        table_parts=["key_value"],
+        lock_key="demo",
+        owner="host:1",
+    )
+
+    assert core.run_with_locks(["sh", "-c", "exit 0"], context, ["lease"]) == LEASE_LOST_EXIT_CODE

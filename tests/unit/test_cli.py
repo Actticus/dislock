@@ -1,6 +1,9 @@
 from unittest.mock import Mock
 
+import pytest
+
 import dislock.cli as cli
+import dislock.core as core
 from dislock.exceptions import ConfigurationError
 
 
@@ -77,3 +80,17 @@ def test_build_context_from_env_builds_schedule_context(monkeypatch):
     assert context.lock_key == "demo"
     assert context.next_run_time == "next-run"
     assert context.jitter_max_seconds == 30.0
+
+
+def test_parse_lease_loss_policy_defaults_to_terminate():
+    assert cli.parse_lease_loss_policy(None) is core.LeaseLossPolicy.TERMINATE
+    assert cli.parse_lease_loss_policy("  ") is core.LeaseLossPolicy.TERMINATE
+
+
+def test_parse_lease_loss_policy_parses_continue():
+    assert cli.parse_lease_loss_policy(" CONTINUE ") is core.LeaseLossPolicy.CONTINUE
+
+
+def test_parse_lease_loss_policy_rejects_unknown_value():
+    with pytest.raises(ConfigurationError):
+        cli.parse_lease_loss_policy("ignore")

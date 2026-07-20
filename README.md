@@ -11,9 +11,26 @@ Two complementary modes, usable alone or together:
 | Mode | Behavior | Use when |
 |------|----------|----------|
 | **schedule** | One lock per schedule slot. Acquired at start, held until the next cron boundary. Long runs may overlap across slots, but duplicate starts within the same slot are rejected. | You want at most one start per scheduled tick. |
-| **lease** | One renewable lock held for the entire runtime of the job (heartbeat-renewed TTL). Released when the command exits. | You want to fully prevent concurrent runs. |
+| **lease** | One renewable lock held for the entire runtime of the job (heartbeat-renewed TTL). Released when the command exits. | You want to keep concurrent runs out for the whole duration of the job. |
 
 Combining `schedule,lease` gives both guarantees: `schedule` is acquired first (outermost) and released last.
+
+### Mutual exclusion is best-effort, not a hard guarantee
+
+The lease is a TTL row in Postgres, not a fence around the wrapped command. Between the moment this process stops renewing and the moment its lock row expires, another process can legitimately acquire the lease. `dislock` cannot make the already-running command stop instantaneously, so a brief overlap is possible in these cases:
+
+- The renewer loses the `value` guard (another owner took the row), misses its local monotonic deadline, or its connection fails.
+- The whole process is `SIGKILL`ed or the machine dies — the row then expires on its own after `RUN_LOCK_TTL_SECONDS`.
+- The command ignores `SIGTERM` and keeps running through the kill grace period.
+
+By default (`LeaseLossPolicy.TERMINATE`) `dislock` narrows the window and never reports a clean success on a lock it no longer held:
+
+- **Wrapped subprocess** (`run_with_locks`, CLI) — the command is sent `SIGTERM`, then `SIGKILL` after 10 s, and `dislock` exits with code `75`.
+- **Guarded Python block** (`LeaseLock`, `acquire_locks`) — the block is *not* interrupted; arbitrary Python code cannot be preempted from outside. On exit `LeaseLostError` is raised, so a block that finished on a lost lease fails loudly instead of looking successful. An exception already propagating from the block is never masked.
+
+Set `LOCK_ON_LEASE_LOSS=continue` (library: `lease_loss_policy=LeaseLossPolicy.CONTINUE`) to only log the loss: the command runs to completion and no `LeaseLostError` is raised.
+
+If your workload requires strict correctness under overlap, make the work itself idempotent or transactionally guarded — do not rely on the lock alone.
 
 ### Startup jitter
 
@@ -95,6 +112,7 @@ LOCK_KEY=etl LOCK_STRATEGY=schedule,lease \
 | `RUN_LOCK_TTL_SECONDS` | for `lease` | `60` | Lease TTL in seconds |
 | `LOCK_LEASE_INTERVAL` | no | derived¹ | Heartbeat interval in seconds (must be ≤ TTL) |
 | `LOCK_JITTER_SECONDS` | no | `0.0` | Max startup delay; actual delay is uniform in `[0, value]` |
+| `LOCK_ON_LEASE_LOSS` | no | `terminate` | `terminate` (SIGTERM → SIGKILL the command, exit `75`) or `continue` (log only) |
 | `CRONJOB_LOCK_LOG_LEVEL` | no | `WARNING` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`; an unrecognized value falls back to `WARNING` with a warning |
 
 ¹ Derived as `clamp(TTL × 0.3, 1.0s, 10.0s)`.
@@ -108,6 +126,7 @@ LOCK_KEY=etl LOCK_STRATEGY=schedule,lease \
 | `0` | Command succeeded, **or** the lock was already held by another process (expected) |
 | `1` | Unexpected runtime failure |
 | `2` | Invalid configuration or CLI usage |
+| `75` | Lease was lost and the command was terminated (`LOCK_ON_LEASE_LOSS=terminate`) |
 
 The wrapped command's own non-zero exit code is propagated as-is.
 
@@ -195,11 +214,23 @@ with LeaseLock(context):
 ```python
 from dislock import LockContext, acquire_locks
 
-with acquire_locks(context, strategies=("schedule", "lease")):
+with acquire_locks(context, strategies=("schedule", "lease")) as session:
     run_my_job()
 ```
 
 `run_with_locks` is just `acquire_locks` wrapped around a subprocess.
+
+When you guard Python code rather than a subprocess, nothing can interrupt your own loop for you — check `session.lease_lost` at safe points and bail out yourself:
+
+```python
+with acquire_locks(context, strategies=("lease",)) as session:
+    for item in items:
+        if session.lease_lost is not None and session.lease_lost.is_set():
+            break  # another process may already own the lease
+        process(item)
+```
+
+The same field exists on the `LockSession` yielded by `dislock.aio.acquire_locks`, as an `asyncio.Event`.
 
 ---
 
@@ -261,6 +292,7 @@ async with aio.acquire_locks(context, strategies=("schedule", "lease")):
 | `lease_interval_seconds` | `float \| None` | lease | Heartbeat cadence (≤ TTL) |
 | `schedule` | `str \| None` | — | Cron expression (informational) |
 | `jitter_max_seconds` | `float` | — | Max startup delay before acquisition; defaults to `0.0` (no delay) |
+| `lease_loss_policy` | `LeaseLossPolicy` | — | `TERMINATE` (default) or `CONTINUE`; only affects `run_with_locks` |
 
 The dataclass is `frozen=True, kw_only=True`. Constructing `LeaseLock` (sync or async) without `run_ttl_seconds` and `lease_interval_seconds` raises `ValueError` at construction time, before any connection is opened.
 
@@ -271,12 +303,13 @@ All exported from `dislock`:
 - `DislockError` — base class
 - `ConfigurationError` — invalid lock configuration
 - `LockNotAcquiredError` — lock already owned by another process
+- `LeaseLostError` — the lease stopped being held while the guarded block was running; raised by `LeaseLock.__exit__` / `__aexit__` under `LeaseLossPolicy.TERMINATE` when the block itself completed without error
 
 ## Public API
 
-**`dislock`** (sync): `ScheduleLock`, `LeaseLock`, `LockContext`, `acquire_locks`, `build_locks`, `run_with_locks`, `ConfigurationError`, `DislockError`, `LockNotAcquiredError`.
+**`dislock`** (sync): `ScheduleLock`, `LeaseLock`, `LockContext`, `LockSession`, `LeaseLossPolicy`, `LEASE_LOST_EXIT_CODE`, `acquire_locks`, `build_locks`, `run_with_locks`, `ConfigurationError`, `DislockError`, `LeaseLostError`, `LockNotAcquiredError`.
 
-**`dislock.aio`** (async): `ScheduleLock`, `LeaseLock`, `acquire_locks`, `build_locks` — same names, same signatures, async context managers.
+**`dislock.aio`** (async): `ScheduleLock`, `LeaseLock`, `LockSession`, `acquire_locks`, `build_locks` — same names, same signatures, async context managers.
 
 ## How it works
 
@@ -285,6 +318,7 @@ All exported from `dislock`:
 - The renewer uses a monotonic local deadline, independent of wall-clock or DB-time drift. If a renewal lands after that deadline, loses the `value` guard, or raises, the renewer marks itself not-OK and stops.
 - On exit, the lease is expired via a **second** connection so cleanup never mixes with the main connection's commit state. Expiry is skipped when the renewer is not OK — the row may already belong to another process, so the `value` guard must not be overridden.
 - The renewer is given 3 s to stop on exit (thread `join` in sync, `wait_for` then `cancel` in async).
+- When the renewer marks itself not-OK it sets a `lease_lost` event. `acquire_locks` yields a `LockSession` carrying that event (`None` when there is no lease lock, or when the policy is `CONTINUE`), and `run_with_locks` polls it every 0.5 s alongside the subprocess.
 - Schedule slot expiry uses the **database** clock: `next_run_time` is computed by `croniter` from `SELECT NOW()`, not from local time.
 
 ## Development

@@ -4,9 +4,10 @@ import asyncio
 import logging
 import random
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from time import monotonic
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Sequence
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -20,7 +21,13 @@ from ._queries import (
     renew_lease_query,
     require_psycopg,
 )
-from .core import LockContext, normalize_lock_strategies, resolve_jitter_delay
+from .core import (
+    LeaseLossPolicy,
+    LockContext,
+    normalize_lock_strategies,
+    raise_on_lease_loss,
+    resolve_jitter_delay,
+)
 from .exceptions import LockNotAcquiredError
 
 LEASE_RENEWER_SHUTDOWN_TIMEOUT = 3.0
@@ -158,6 +165,7 @@ class LeaseRenewer:
         owner_value: str,
         interval_seconds: float,
         stop_event: asyncio.Event,
+        lost_event: asyncio.Event,
     ) -> None:
         self.dsn = dsn
         self.table_parts = table_parts
@@ -166,6 +174,7 @@ class LeaseRenewer:
         self.owner_value = owner_value
         self.interval_seconds = interval_seconds
         self.stop_event = stop_event
+        self.lost_event = lost_event
         self.ok = True
         self._clock = monotonic
         self.lease_deadline = 0.0
@@ -259,6 +268,8 @@ class LeaseRenewer:
             )
             self.ok = False
         finally:
+            if not self.ok:
+                self.lost_event.set()
             await close_connection(connection)
             logger.info("Lease renew task stopped", extra={"key": self.run_key, "ok": self.ok})
 
@@ -281,6 +292,7 @@ class LeaseLock:
         self.context = context
         self.connection: Any = None
         self.stop_event = asyncio.Event()
+        self.lease_lost = asyncio.Event()
         self.renewer = LeaseRenewer(
             dsn=context.url,
             table_parts=context.table_parts,
@@ -289,6 +301,7 @@ class LeaseLock:
             owner_value=context.owner,
             interval_seconds=context.lease_interval_seconds,
             stop_event=self.stop_event,
+            lost_event=self.lease_lost,
         )
         self.renewer_task: asyncio.Task[None] | None = None
 
@@ -315,7 +328,7 @@ class LeaseLock:
         self.renewer_task = asyncio.create_task(self.renewer.run())
         return self
 
-    async def __aexit__(self, *_: object) -> bool:
+    async def __aexit__(self, exc_type: type[BaseException] | None, *_: object) -> bool:
         self.stop_event.set()
         await self._join_renewer()
         if not self.renewer.ok:
@@ -347,6 +360,10 @@ class LeaseLock:
         finally:
             await close_connection(self.connection)
             await close_connection(other_connection)
+
+        # Only when the block itself succeeded: an in-flight exception is the more useful signal.
+        if exc_type is None and self.lease_lost.is_set():
+            raise_on_lease_loss(self.context)
         return False
 
     async def _join_renewer(self) -> None:
@@ -384,10 +401,30 @@ async def apply_startup_jitter(max_seconds: float) -> float:
     return delay
 
 
+@dataclass(frozen=True, kw_only=True)
+class LockSession:
+    """Handle yielded by `acquire_locks`. `lease_lost` is set when the lease can no longer be held."""
+
+    lease_lost: asyncio.Event | None = None
+
+
+def resolve_lease_lost_event(
+    locks: Sequence[ScheduleLock | LeaseLock], policy: LeaseLossPolicy
+) -> asyncio.Event | None:
+    if policy is LeaseLossPolicy.CONTINUE:
+        return None
+    return next((lock.lease_lost for lock in locks if isinstance(lock, LeaseLock)), None)
+
+
 @asynccontextmanager
-async def acquire_locks(context: LockContext, strategies: Iterable[str]) -> AsyncIterator[None]:
+async def acquire_locks(
+    context: LockContext, strategies: Iterable[str]
+) -> AsyncIterator[LockSession]:
     await apply_startup_jitter(context.jitter_max_seconds)
     async with AsyncExitStack() as stack:
-        for lock in build_locks(context, strategies):
-            await stack.enter_async_context(lock)
-        yield
+        locks = [
+            await stack.enter_async_context(lock) for lock in build_locks(context, strategies)
+        ]
+        yield LockSession(
+            lease_lost=resolve_lease_lost_event(locks, context.lease_loss_policy)
+        )

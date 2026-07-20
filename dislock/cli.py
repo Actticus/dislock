@@ -8,6 +8,7 @@ from .core import (
     LEASE_TTL,
     MAX_LEASE_INTERVAL_SECONDS,
     MIN_LEASE_INTERVAL_SECONDS,
+    LeaseLossPolicy,
     LockContext,
     close_connection,
     get_db_time,
@@ -71,12 +72,23 @@ def parse_jitter_seconds(raw: str | None) -> float:
     return value
 
 
+def parse_lease_loss_policy(raw: str | None) -> LeaseLossPolicy:
+    value = (raw or "").strip().lower() or LeaseLossPolicy.TERMINATE.value
+    try:
+        return LeaseLossPolicy(value)
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"LOCK_ON_LEASE_LOSS must be 'terminate' or 'continue' (got {raw!r})."
+        ) from exc
+
+
 def build_context_from_env(url_env_name: str) -> tuple[tuple[str, ...], LockContext]:
     require_cli_dependencies()
     lock_table_raw = os.environ.get("LOCK_TABLE", "key_value")
     url = require_env(url_env_name)
     lock_strategies = parse_lock_strategies(os.environ.get("LOCK_STRATEGY", "schedule"))
     jitter_max_seconds = parse_jitter_seconds(os.environ.get("LOCK_JITTER_SECONDS"))
+    lease_loss_policy = parse_lease_loss_policy(os.environ.get("LOCK_ON_LEASE_LOSS"))
 
     lease_ttl_seconds = None
     lease_interval_seconds = None
@@ -117,6 +129,7 @@ def build_context_from_env(url_env_name: str) -> tuple[tuple[str, ...], LockCont
         lease_interval_seconds=lease_interval_seconds,
         next_run_time=next_run_time,
         jitter_max_seconds=jitter_max_seconds,
+        lease_loss_policy=lease_loss_policy,
     )
 
     logger.info("Lock strategies: %s", ", ".join(lock_strategies))
