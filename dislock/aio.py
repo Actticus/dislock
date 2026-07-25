@@ -6,8 +6,20 @@ import random
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 from time import monotonic
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    ParamSpec,
+    Sequence,
+    TypeVar,
+)
 
 if TYPE_CHECKING:
     pass
@@ -30,7 +42,7 @@ from .core import (
     resolve_jitter_delay,
     resolve_retry_delay,
 )
-from .exceptions import ConfigurationError, LockNotAcquiredError
+from .exceptions import ConfigurationError, LeaseLostError, LockNotAcquiredError
 
 LEASE_RENEWER_SHUTDOWN_TIMEOUT = 3.0
 
@@ -468,3 +480,59 @@ async def acquire_locks(
         yield LockSession(
             lease_lost=resolve_lease_lost_event(locks, context.lease_loss_policy)
         )
+
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+async def _run_until_lease_lost(
+    coro: Awaitable[R], lease_lost: asyncio.Event | None, lease_key: str
+) -> R:
+    """Await the guarded coroutine; cancel and raise `LeaseLostError` if the lease drops first."""
+    task = asyncio.ensure_future(coro)
+    if lease_lost is None:
+        return await task
+
+    lost_waiter = asyncio.ensure_future(lease_lost.wait())
+    try:
+        await asyncio.wait({task, lost_waiter}, return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            return task.result()
+
+        logger.error("Lease lost; cancelling guarded coroutine", extra={"key": lease_key})
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        raise LeaseLostError(
+            f"Lease {lease_key} was lost while the guarded coroutine was running; "
+            "another process may have owned it concurrently."
+        )
+    finally:
+        lost_waiter.cancel()
+
+
+def with_locks(
+    context: LockContext, strategies: Iterable[str]
+) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Coroutine[Any, Any, R]]]:
+    """Guard a coroutine function so it runs only while the configured locks are held.
+
+    Raises `LockNotAcquiredError` if the slot is already taken. Under `LeaseLossPolicy.TERMINATE`
+    a lost lease cancels the in-flight coroutine and raises `LeaseLostError`; under `CONTINUE`
+    the coroutine runs to completion.
+    """
+    strategies = tuple(strategies)
+
+    def decorator(func: Callable[P, Awaitable[R]]) -> Callable[P, Coroutine[Any, Any, R]]:
+        @wraps(func)
+        async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            async with acquire_locks(context, strategies) as session:
+                return await _run_until_lease_lost(
+                    func(*args, **kwargs), session.lease_lost, context.lease_key
+                )
+
+        return wrapper
+
+    return decorator

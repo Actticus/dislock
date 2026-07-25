@@ -505,3 +505,61 @@ def test_run_with_locks__lease_lost_on_exit__returns_lease_lost_code(monkeypatch
     )
 
     assert core.run_with_locks(["sh", "-c", "exit 0"], context, ["lease"]) == LEASE_LOST_EXIT_CODE
+
+
+def _demo_context():
+    return LockContext(
+        url="postgresql://example",
+        table_parts=["key_value"],
+        lock_key="demo",
+        owner="host:1",
+    )
+
+
+def test_with_locks__runs_body_inside_acquired_locks(monkeypatch):
+    from contextlib import contextmanager
+
+    order = []
+
+    @contextmanager
+    def fake_acquire_locks(_context, strategies):
+        order.append(("enter", tuple(strategies)))
+        yield core.LockSession(lease_lost=None)
+        order.append(("exit", None))
+
+    monkeypatch.setattr(core, "acquire_locks", fake_acquire_locks)
+
+    @core.with_locks(_demo_context(), ["schedule"])
+    def guarded(value):
+        order.append(("body", value))
+        return value * 2
+
+    assert guarded(21) == 42
+    assert order == [("enter", ("schedule",)), ("body", 21), ("exit", None)]
+
+
+def test_with_locks__lock_not_acquired__propagates(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_acquire_locks(_context, _strategies):
+        raise core.LockNotAcquiredError("taken")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(core, "acquire_locks", fake_acquire_locks)
+
+    @core.with_locks(_demo_context(), ["schedule"])
+    def guarded():
+        pytest.fail("body must not run when the lock is not acquired")
+
+    with pytest.raises(core.LockNotAcquiredError):
+        guarded()
+
+
+def test_with_locks__preserves_function_metadata(monkeypatch):
+    @core.with_locks(_demo_context(), ["schedule"])
+    def guarded():
+        """Guarded docstring."""
+
+    assert guarded.__name__ == "guarded"
+    assert guarded.__doc__ == "Guarded docstring."

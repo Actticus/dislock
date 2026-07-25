@@ -12,6 +12,7 @@ from .core import (
     acquire_locks,
     build_locks,
     run_with_locks,
+    with_locks,
 )
 from .exceptions import (
     ConfigurationError,
@@ -36,6 +37,7 @@ __all__ = [
     "acquire_locks",
     "build_locks",
     "run_with_locks",
+    "with_locks",
 ]
 
 

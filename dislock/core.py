@@ -7,9 +7,20 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from functools import wraps
 from threading import Event, Thread
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Literal, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Literal,
+    ParamSpec,
+    Sequence,
+    TypeVar,
+)
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -598,3 +609,29 @@ def run_with_locks(cmd_parts: list[str], context: LockContext, strategies: Itera
     except LeaseLostError as exc:
         logger.error("%s", exc)
         return LEASE_LOST_EXIT_CODE
+
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def with_locks(
+    context: LockContext, strategies: Iterable[str]
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Guard a function so it runs only while the configured locks are held.
+
+    Raises `LockNotAcquiredError` if the slot is already taken, and `LeaseLostError` on exit
+    when the lease dropped during a call that otherwise completed (see `LeaseLossPolicy`).
+    A running synchronous call cannot be pre-empted, so mutual exclusion is best-effort.
+    """
+    strategies = tuple(strategies)
+
+    def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        @wraps(func)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            with acquire_locks(context, strategies):
+                return func(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
