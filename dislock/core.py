@@ -33,9 +33,27 @@ LOCK_ORDER = ("schedule", "lease")
 LEASE_LOST_EXIT_CODE = 75
 COMMAND_POLL_INTERVAL_SECONDS = 0.5
 TERMINATE_GRACE_SECONDS = 10.0
+LEASE_RETRY_BASE_DELAY_SECONDS = 0.1
+LEASE_RETRY_MAX_DELAY_SECONDS = 2.0
 
 logging.getLogger("dislock").addHandler(logging.NullHandler())
 logger = logging.getLogger(__name__)
+
+
+class RenewOutcome(Enum):
+    """Result of one renewal attempt. `FAILED` is transient, `LOST` is definitive."""
+
+    EXTENDED = "extended"
+    LOST = "lost"
+    FAILED = "failed"
+
+
+def resolve_retry_delay(attempt: int, remaining_seconds: float) -> float | None:
+    """Backoff for a 0-based attempt, truncated to the lease deadline. None when no time is left."""
+    if remaining_seconds <= 0.0:
+        return None
+    delay = min(LEASE_RETRY_BASE_DELAY_SECONDS * 2**attempt, LEASE_RETRY_MAX_DELAY_SECONDS)
+    return min(delay, remaining_seconds)
 
 
 class LeaseLossPolicy(str, Enum):
@@ -349,63 +367,25 @@ class LeaseRenewer(Thread):
                 if self.stop_event.wait(wait_timeout):
                     break
 
-                renew_started_at = self._clock()
-                if renew_started_at >= self.lease_deadline:
-                    logger.error(
-                        "Lease renew skipped after local monotonic deadline: key=%s deadline=%.6f now=%.6f",
-                        self.run_key,
-                        self.lease_deadline,
-                        renew_started_at,
-                    )
-                    self.ok = False
-                    break
+                outcome, connection = self._renew_until_deadline(connection)
+                renewed_at = self._clock()
 
-                try:
-                    extended = renew_lease(
-                        conn=connection,
-                        table_parts=self.table_parts,
-                        key=self.run_key,
-                        ttl_seconds=self.ttl_seconds,
-                        owner_value=self.owner_value,
-                    )
-                    connection.commit()
-                    renewed_at = self._clock()
-                    if not extended:
-                        logger.error(
-                            "Lease renew failed (ownership lost or row missing): key=%s",
-                            self.run_key,
-                        )
+                match outcome:
+                    case RenewOutcome.EXTENDED:
+                        if renewed_at >= self.lease_deadline:
+                            logger.error(
+                                "Lease renew completed after local monotonic deadline: key=%s deadline=%.6f now=%.6f",
+                                self.run_key,
+                                self.lease_deadline,
+                                renewed_at,
+                            )
+                            self.ok = False
+                            break
+                        self.lease_deadline = renewed_at + self.ttl_seconds
+                        next_renew_at = renewed_at + self.interval_seconds
+                    case RenewOutcome.LOST | RenewOutcome.FAILED:
                         self.ok = False
                         break
-                    if renewed_at >= self.lease_deadline:
-                        logger.error(
-                            "Lease renew completed after local monotonic deadline: key=%s deadline=%.6f now=%.6f",
-                            self.run_key,
-                            self.lease_deadline,
-                            renewed_at,
-                        )
-                        self.ok = False
-                        break
-                    self.lease_deadline = renewed_at + self.ttl_seconds
-                    next_renew_at = renewed_at + self.interval_seconds
-                except Exception as exc:
-                    try:
-                        connection.rollback()
-                    except Exception as rollback_exc:  # pragma: no cover
-                        logger.error(
-                            "Lease renew rollback failed: key=%s error=%s",
-                            self.run_key,
-                            rollback_exc,
-                            exc_info=True,
-                        )
-                    logger.error(
-                        "Lease renew exception: key=%s error=%s",
-                        self.run_key,
-                        exc,
-                        exc_info=True,
-                    )
-                    self.ok = False
-                    break
         except Exception as exc:  # pragma: no cover
             logger.error("Lease renew thread could not start/connect: %s", exc, exc_info=True)
             self.ok = False
@@ -414,6 +394,85 @@ class LeaseRenewer(Thread):
                 self.lost_event.set()
             close_connection(connection)
             logger.info("Lease renew thread stopped: key=%s ok=%s", self.run_key, self.ok)
+
+    def _renew_once(self, connection: Any) -> RenewOutcome:
+        try:
+            extended = renew_lease(
+                conn=connection,
+                table_parts=self.table_parts,
+                key=self.run_key,
+                ttl_seconds=self.ttl_seconds,
+                owner_value=self.owner_value,
+            )
+            connection.commit()
+        except Exception as exc:
+            try:
+                connection.rollback()
+            except Exception as rollback_exc:  # pragma: no cover
+                logger.error(
+                    "Lease renew rollback failed: key=%s error=%s",
+                    self.run_key,
+                    rollback_exc,
+                    exc_info=True,
+                )
+            logger.warning(
+                "Lease renew attempt failed: key=%s error=%s",
+                self.run_key,
+                exc,
+                exc_info=True,
+            )
+            return RenewOutcome.FAILED
+
+        if not extended:
+            logger.error(
+                "Lease renew rejected (ownership lost or row missing): key=%s",
+                self.run_key,
+            )
+            return RenewOutcome.LOST
+        return RenewOutcome.EXTENDED
+
+    def _reconnect(self) -> Any | None:
+        try:
+            return psycopg.connect(self.dsn, autocommit=False)
+        except Exception as exc:
+            logger.warning(
+                "Lease renew reconnect failed: key=%s error=%s",
+                self.run_key,
+                exc,
+                exc_info=True,
+            )
+            return None
+
+    def _renew_until_deadline(self, connection: Any) -> tuple[RenewOutcome, Any]:
+        """Retry transient failures with backoff while the monotonic lease deadline allows it."""
+        attempt = 0
+        while True:
+            now = self._clock()
+            if now >= self.lease_deadline:
+                logger.error(
+                    "Lease renew abandoned at local monotonic deadline: key=%s deadline=%.6f now=%.6f",
+                    self.run_key,
+                    self.lease_deadline,
+                    now,
+                )
+                return RenewOutcome.LOST, connection
+
+            if connection is None:
+                connection = self._reconnect()
+
+            if connection is not None:
+                outcome = self._renew_once(connection)
+                if outcome is not RenewOutcome.FAILED:
+                    return outcome, connection
+                # A failed statement usually leaves the connection unusable; drop it and redial.
+                close_connection(connection)
+                connection = None
+
+            delay = resolve_retry_delay(attempt, self.lease_deadline - self._clock())
+            # Reached only after a failed attempt, so giving up here is a genuine renewal failure.
+            if delay is None or self.stop_event.wait(delay):
+                return RenewOutcome.LOST, connection
+            attempt += 1
 
 
 class LeaseLock(BaseLock):

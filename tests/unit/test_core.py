@@ -17,6 +17,7 @@ from dislock.core import (
     parse_table_name,
     resolve_jitter_delay,
     resolve_lease_lost_event,
+    resolve_retry_delay,
 )
 from dislock.exceptions import LeaseLostError
 
@@ -226,6 +227,142 @@ def test_lease_renewer_marks_not_ok_when_monotonic_deadline_is_missed(monkeypatc
 
     assert renewer.ok is False
     assert lost_event.is_set() is True
+
+
+@pytest.mark.parametrize(
+    ("attempt", "remaining", "expected"),
+    [
+        (0, 60.0, 0.1),
+        (1, 60.0, 0.2),
+        (4, 60.0, 1.6),
+        (10, 60.0, 2.0),
+        (3, 0.05, 0.05),
+        (0, 0.0, None),
+        (0, -1.0, None),
+    ],
+)
+def test_resolve_retry_delay(attempt, remaining, expected):
+    assert resolve_retry_delay(attempt, remaining) == expected
+
+
+class _FakeConnection:
+    def __init__(self, autocommit):
+        self.autocommit = autocommit
+        self.commit_calls = 0
+        self.rollback_calls = 0
+        self.closed = False
+
+    def commit(self):
+        self.commit_calls += 1
+
+    def rollback(self):
+        self.rollback_calls += 1
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeStopEvent:
+    def __init__(self, waits):
+        self._waits = iter(waits)
+        self.delays = []
+
+    def is_set(self) -> bool:
+        return False
+
+    def wait(self, timeout):
+        self.delays.append(timeout)
+        return next(self._waits)
+
+
+def _make_renewer(monkeypatch, *, renew, stop_event, ttl_seconds=30.0, connections=None):
+    def fake_connect(_dsn, autocommit):
+        conn = _FakeConnection(autocommit)
+        if connections is not None:
+            connections.append(conn)
+        return conn
+
+    monkeypatch.setattr(
+        "dislock.core.psycopg",
+        type("FakePsycopg", (), {"connect": staticmethod(fake_connect)}),
+    )
+    monkeypatch.setattr("dislock.core.renew_lease", renew)
+
+    return LeaseRenewer(
+        dsn="postgresql://example",
+        table_parts=["key_value"],
+        run_key="lease-key",
+        ttl_seconds=ttl_seconds,
+        owner_value="owner-1",
+        interval_seconds=1.0,
+        stop_event=stop_event,
+        lost_event=Event(),
+    )
+
+
+def test_lease_renewer__transient_error_then_success__stays_ok(monkeypatch):
+    attempts = []
+
+    def flaky_renew(**_kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("connection reset by peer")
+        return True
+
+    connections = []
+    stop_event = _FakeStopEvent([False, False, True])
+    renewer = _make_renewer(
+        monkeypatch, renew=flaky_renew, stop_event=stop_event, connections=connections
+    )
+
+    renewer.run()
+
+    assert renewer.ok is True
+    assert renewer.lost_event.is_set() is False
+    assert len(attempts) == 2
+    # Initial dial plus a redial after the failed statement poisoned the connection.
+    assert len(connections) == 2
+    assert connections[0].closed is True
+    assert stop_event.delays[1] == core.LEASE_RETRY_BASE_DELAY_SECONDS
+
+
+def test_lease_renewer__ownership_rejected__does_not_retry(monkeypatch):
+    attempts = []
+
+    def rejecting_renew(**_kwargs):
+        attempts.append(1)
+        return False
+
+    stop_event = _FakeStopEvent([False, True])
+    renewer = _make_renewer(monkeypatch, renew=rejecting_renew, stop_event=stop_event)
+
+    renewer.run()
+
+    assert renewer.ok is False
+    assert renewer.lost_event.is_set() is True
+    assert len(attempts) == 1
+
+
+def test_lease_renewer__errors_past_deadline__gives_up(monkeypatch):
+    attempts = []
+
+    def failing_renew(**_kwargs):
+        attempts.append(1)
+        raise OSError("connection reset by peer")
+
+    stop_event = _FakeStopEvent([False] * 200)
+    renewer = _make_renewer(
+        monkeypatch, renew=failing_renew, stop_event=stop_event, ttl_seconds=5.0
+    )
+
+    ticks = iter(range(1000))
+    renewer._clock = lambda: float(next(ticks)) * 0.5
+
+    renewer.run()
+
+    assert renewer.ok is False
+    assert renewer.lost_event.is_set() is True
+    assert len(attempts) > 1
 
 
 def test_resolve_lease_lost_event__continue_policy__returns_none():
