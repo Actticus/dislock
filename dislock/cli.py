@@ -25,12 +25,13 @@ USAGE = "Usage: dislock <URL_ENV_NAME> <command...>"
 try:  # pragma: no cover - exercised indirectly in runtime environments
     import croniter
 except ModuleNotFoundError:  # pragma: no cover
-    croniter = None
+    # Optional runtime dependency; guarded by the "schedule" strategy branch below.
+    croniter = None  # type: ignore[assignment]
 
 try:  # pragma: no cover - exercised indirectly in runtime environments
     import psycopg
 except ModuleNotFoundError:  # pragma: no cover
-    psycopg = None
+    psycopg = None  # type: ignore[assignment]
 
 
 def require_env(name: str) -> str:
@@ -41,7 +42,7 @@ def require_env(name: str) -> str:
 
 
 def require_cli_dependencies() -> None:
-    missing = []
+    missing: list[str] = []
     if croniter is None:
         missing.append("croniter")
     if psycopg is None:

@@ -9,7 +9,7 @@ from datetime import datetime
 from enum import Enum
 from threading import Event, Thread
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Literal, Sequence
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -23,7 +23,7 @@ from ._queries import (
     renew_lease_query,
     require_psycopg,
 )
-from .exceptions import LeaseLostError, LockNotAcquiredError
+from .exceptions import ConfigurationError, LeaseLostError, LockNotAcquiredError
 
 MIN_LEASE_INTERVAL_SECONDS = 1.0
 MAX_LEASE_INTERVAL_SECONDS = 10.0
@@ -298,6 +298,8 @@ class ScheduleLock(BaseLock):
 
     def __enter__(self) -> ScheduleLock:
         require_psycopg()
+        if self.context.next_run_time is None:
+            raise ConfigurationError("LockContext.next_run_time is required for ScheduleLock.")
         logger.info("Connecting to database for schedule-lock...")
         self.connection = psycopg.connect(self.context.url, autocommit=False)
 
@@ -317,7 +319,7 @@ class ScheduleLock(BaseLock):
             )
         return self
 
-    def __exit__(self, *_: object) -> bool:
+    def __exit__(self, *_: object) -> Literal[False]:
         close_connection(self.connection)
         return False
 
@@ -520,7 +522,7 @@ class LeaseLock(BaseLock):
         self.lease_renewer.start()
         return self
 
-    def __exit__(self, exc_type: type[BaseException] | None, *_: object) -> bool:
+    def __exit__(self, exc_type: type[BaseException] | None, *_: object) -> Literal[False]:
         self.stop_event.set()
         self.lease_renewer.join(timeout=3.0)
         if not self.lease_renewer.ok:
@@ -554,8 +556,8 @@ class LeaseLock(BaseLock):
         return False
 
 
-def build_locks(context: LockContext, strategies: Iterable[str]) -> list[BaseLock]:
-    lock_mapping = {
+def build_locks(context: LockContext, strategies: Iterable[str]) -> list[ScheduleLock | LeaseLock]:
+    lock_mapping: dict[str, type[ScheduleLock] | type[LeaseLock]] = {
         "schedule": ScheduleLock,
         "lease": LeaseLock,
     }
@@ -570,7 +572,7 @@ class LockSession:
 
 
 def resolve_lease_lost_event(
-    locks: Sequence[BaseLock], policy: LeaseLossPolicy
+    locks: Sequence[ScheduleLock | LeaseLock], policy: LeaseLossPolicy
 ) -> Event | None:
     if policy is LeaseLossPolicy.CONTINUE:
         return None
@@ -581,7 +583,9 @@ def resolve_lease_lost_event(
 def acquire_locks(context: LockContext, strategies: Iterable[str]) -> Iterator[LockSession]:
     apply_startup_jitter(context.jitter_max_seconds)
     with ExitStack() as stack:
-        locks = [stack.enter_context(lock) for lock in build_locks(context, strategies)]
+        locks = build_locks(context, strategies)
+        for lock in locks:
+            stack.enter_context(lock)
         yield LockSession(
             lease_lost=resolve_lease_lost_event(locks, context.lease_loss_policy)
         )

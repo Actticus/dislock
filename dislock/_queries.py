@@ -6,8 +6,9 @@ try:  # pragma: no cover - exercised indirectly in runtime environments
     import psycopg
     from psycopg import sql
 except ModuleNotFoundError:  # pragma: no cover
-    psycopg = None
-    sql = None
+    # Optional runtime dependency; require_psycopg() guards every use of these names.
+    psycopg = None  # type: ignore[assignment]
+    sql = None  # type: ignore[assignment]
 
 
 def require_psycopg() -> None:

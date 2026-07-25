@@ -29,6 +29,10 @@ classifiers = [
     "Topic :: System :: Systems Administration",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Actticus/dislock"
+Repository = "https://github.com/Actticus/dislock"
+
 [project.scripts]
 dislock = "dislock.cli:main"
 
@@ -37,7 +41,10 @@ packages = ["dislock"]
 
 [dependency-groups]
 dev = [
+    "mypy>=2.3.0",
     "pytest>=8.0.0",
+    "ruff>=0.15.22",
+    "types-croniter>=2.0.5",
 ]
 
 [tool.pytest.ini_options]

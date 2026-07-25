@@ -10,7 +10,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Sequence
 
 if TYPE_CHECKING:
-    from psycopg import AsyncConnection
+    pass
 
 from ._queries import (
     acquire_lock_query,
@@ -30,7 +30,7 @@ from .core import (
     resolve_jitter_delay,
     resolve_retry_delay,
 )
-from .exceptions import LockNotAcquiredError
+from .exceptions import ConfigurationError, LockNotAcquiredError
 
 LEASE_RENEWER_SHUTDOWN_TIMEOUT = 3.0
 
@@ -131,6 +131,8 @@ class ScheduleLock:
 
     async def __aenter__(self) -> ScheduleLock:
         require_psycopg()
+        if self.context.next_run_time is None:
+            raise ConfigurationError("LockContext.next_run_time is required for ScheduleLock.")
         logger.info("Connecting to database for schedule-lock")
         self.connection = await psycopg.AsyncConnection.connect(self.context.url, autocommit=False)
 
@@ -460,9 +462,9 @@ async def acquire_locks(
 ) -> AsyncIterator[LockSession]:
     await apply_startup_jitter(context.jitter_max_seconds)
     async with AsyncExitStack() as stack:
-        locks = [
-            await stack.enter_async_context(lock) for lock in build_locks(context, strategies)
-        ]
+        locks = build_locks(context, strategies)
+        for lock in locks:
+            await stack.enter_async_context(lock)
         yield LockSession(
             lease_lost=resolve_lease_lost_event(locks, context.lease_loss_policy)
         )
