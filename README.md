@@ -1,5 +1,12 @@
 # dislock
 
+[![CI](https://github.com/Actticus/dislock/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Actticus/dislock/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/dislock.svg)](https://pypi.org/project/dislock/)
+[![Python](https://img.shields.io/pypi/pyversions/dislock.svg)](https://pypi.org/project/dislock/)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![Checked with mypy](https://img.shields.io/badge/mypy-checked-2a6db2.svg)](https://mypy-lang.org/)
+
 **PostgreSQL-backed distributed locks for cron jobs and one-off commands.**
 
 `dislock` prevents the same job from running twice across machines using a single Postgres table. It ships as both a Python library (sync and async) and a CLI wrapper for any shell command.
